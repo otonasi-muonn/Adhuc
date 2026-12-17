@@ -37,12 +37,15 @@ type Scope struct {
 // Workspace is the part of the file system an observer is allowed to see.
 // All reads go through os.Root, so paths cannot escape Dir even via symlinks.
 type Workspace struct {
-	Dir      string
-	Scope    Scope
-	root     *os.Root
-	files    []string // slash-separated, relative to Dir, sorted
-	allowed  map[string]bool
-	tooLarge []string // files read() could not return; one observer per workspace
+	Dir     string
+	Scope   Scope
+	root    *os.Root
+	files   []string // slash-separated, relative to Dir, sorted
+	allowed map[string]bool
+	// What the one observer using this workspace actually looked at.
+	listed   map[string]bool // returned by files()
+	read     map[string]bool // passed to read()
+	tooLarge []string        // read() could not return them
 }
 
 func OpenWorkspace(dir string) (*Workspace, error) {
@@ -182,10 +185,12 @@ func walkFiles(root *os.Root) (files []string, truncated bool, err error) {
 // A pattern without "/" matches the base name at any depth ("*.go");
 // a pattern with "/" matches the whole path ("src/**/*.ts").
 func (w *Workspace) Files(patterns []string) []string {
-	if len(patterns) == 0 {
-		return w.files
-	}
 	var out []string
+	defer func() { w.note(&w.listed, out) }()
+	if len(patterns) == 0 {
+		out = w.files
+		return out
+	}
 	for _, f := range w.files {
 		for _, pat := range patterns {
 			target := f
@@ -212,6 +217,7 @@ func (w *Workspace) Read(p string) (string, error) {
 	if !w.allowed[p] {
 		return "", fmt.Errorf("%q is not a file in this workspace (use a path returned by files())", p)
 	}
+	w.note(&w.read, []string{p})
 	f, err := w.root.Open(filepath.FromSlash(p))
 	if err != nil {
 		return "", err
@@ -231,6 +237,25 @@ func (w *Workspace) Read(p string) (string, error) {
 		return "", nil
 	}
 	return string(data), nil
+}
+
+// Coverage is measured by the engine, not declared by the observer: a result
+// built from no files at all says nothing about the project, which is
+// different from a result that looked and found nothing.
+type Coverage struct {
+	Listed int `json:"listed"` // distinct files returned by files()
+	Read   int `json:"read"`   // distinct files passed to read()
+}
+
+func (w *Workspace) Coverage() Coverage { return Coverage{Listed: len(w.listed), Read: len(w.read)} }
+
+func (w *Workspace) note(set *map[string]bool, paths []string) {
+	if *set == nil {
+		*set = map[string]bool{}
+	}
+	for _, p := range paths {
+		(*set)[p] = true
+	}
 }
 
 func contains(list []string, s string) bool {

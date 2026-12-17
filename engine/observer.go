@@ -92,7 +92,8 @@ type Result struct {
 	Observations []Observation `json:"observations"`
 	// TooLarge lists files the observer tried to read but could not (over
 	// maxReadBytes): its result does not cover them.
-	TooLarge []string `json:"tooLarge,omitempty"`
+	TooLarge []string  `json:"tooLarge,omitempty"`
+	Coverage *Coverage `json:"coverage,omitempty"`
 }
 
 const maxLogLines = 200
@@ -168,5 +169,7 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 		return fail(err)
 	}
 	res.Status, res.Observations, res.TooLarge = "ok", obs, ws.tooLarge
+	cov := ws.Coverage()
+	res.Coverage = &cov
 	return res
 }

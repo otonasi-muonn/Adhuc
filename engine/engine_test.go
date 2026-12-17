@@ -169,15 +169,15 @@ func TestStandardValidation(t *testing.T) {
 		`{"kind": "bars", "items": [{"label": "a", "value": "3"}]}`:               `items[0].value: must be a number`,
 		`{"kind": "bars", "items": [{"label": "a", "value": 1, "path": "../x"}]}`: `items[0].path`,
 		// Output paths have the same scope as read(): no ignored or invisible files.
-		`{"kind": "findings", "items": [{"message": "m", "path": ".env"}]}`:       `not a file in this workspace`,
+		`{"kind": "findings", "items": [{"message": "m", "path": ".env"}]}`:        `not a file in this workspace`,
 		`{"kind": "findings", "items": [{"message": "m", "path": ".git/config"}]}`: `not a file in this workspace`,
 		`{"kind": "findings", "items": [{"message": "m", "path": "C:/x.go"}]}`:     `not a file in this workspace`,
-		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:               `rows[0]: must be a list of 2 values`,
-		`{"kind": "findings", "items": [{"message": "m", "severity": "fatal"}]}`:  `severity`,
-		`{"kind": "findings", "items": [{"message": "m", "line": 0}]}`:            `line: must be an integer >= 1`,
-		`[{"kind": "metric", "value": 1}, 3]`:                                     `result[1]: must be a dict`,
-		`{"kind": "metric", "value": float("nan")}`:                               `not a finite number`,
-		`{"kind": "metric", "value": files}`:                                      `cannot be part of an observation`,
+		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:                `rows[0]: must be a list of 2 values`,
+		`{"kind": "findings", "items": [{"message": "m", "severity": "fatal"}]}`:   `severity`,
+		`{"kind": "findings", "items": [{"message": "m", "line": 0}]}`:             `line: must be an integer >= 1`,
+		`[{"kind": "metric", "value": 1}, 3]`:                                      `result[1]: must be a dict`,
+		`{"kind": "metric", "value": float("nan")}`:                                `not a finite number`,
+		`{"kind": "metric", "value": files}`:                                       `cannot be part of an observation`,
 	}
 	for ret, want := range invalid {
 		res := runCode(t, dir, "def observe():\n    return "+ret+"\n")
@@ -279,4 +279,21 @@ func TestRunCommand(t *testing.T) {
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// "Found nothing" and "looked at nothing" must be distinguishable, and the
+// engine, not the observer, says which one it was.
+func TestCoverageIsMeasured(t *testing.T) {
+	dir := project(t, map[string]string{"a.go": "x\n", "b.go": "y\n"})
+	cases := map[string]Coverage{
+		`len(files("*.rs"))`:               {Listed: 0, Read: 0},
+		`len(files("*.go"))`:               {Listed: 2, Read: 0},
+		`len(read("a.go") + read("a.go"))`: {Listed: 0, Read: 1},
+	}
+	for expr, want := range cases {
+		res := runCode(t, dir, "def observe():\n    return {\"kind\": \"metric\", \"value\": "+expr+"}\n")
+		if res.Status != "ok" || res.Coverage == nil || *res.Coverage != want {
+			t.Errorf("%s: want coverage %+v, got status=%s error=%q coverage=%+v", expr, want, res.Status, res.Error, res.Coverage)
+		}
+	}
 }

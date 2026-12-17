@@ -139,3 +139,8 @@ pre.error { color: var(--vscode-errorForeground); }
 pre.banner { padding: 8px; border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100); border-radius: var(--radius); margin-bottom: var(--gap); }
 .logs { margin-top: 8px; color: var(--muted); font-size: 0.9em; }
 .logs summary { cursor: pointer; }
+
+/* An observer that looked at no file: present, but quiet. */
+.card.blind {
+  opacity: 0.55;
+}

@@ -158,20 +158,25 @@
     flush();
 
     const isNew = fresh && seen && !seen.has(ob.id);
+    // Measured by the engine: an observer that looked at no file has said nothing
+    // about this project, which is not the same as finding zero.
+    const cov = ob.coverage;
+    const blind = ob.status === "ok" && cov && cov.listed === 0 && cov.read === 0;
+    const looked = cov ? Math.max(cov.listed, cov.read) : 0;
     return h(
       "section",
-      { class: `card ${ob.status}${isNew ? " new" : ""}` },
+      { class: `card ${ob.status}${blind ? " blind" : ""}${isNew ? " new" : ""}` },
       h(
         "header",
         {},
         h("h2", {}, ob.title),
         h("span", { class: `badge ${ob.source}` }, { builtin: "組み込み", user: "ユーザー", project: "プロジェクト" }[ob.source] || ob.source),
         h("span", { class: "spacer" }),
-        h("span", { class: "meta" }, `${ob.durationMs} ms`),
+        h("span", { class: "meta", title: cov ? `files() で ${cov.listed} 個、read() で ${cov.read} 個のファイルを参照` : "" }, cov && !blind ? `${looked.toLocaleString()} files · ${ob.durationMs} ms` : `${ob.durationMs} ms`),
         ob.path ? h("button", { class: "link", title: ob.path, onclick: () => vscode.postMessage({ type: "openObserver", path: ob.path }) }, "ソース") : null,
       ),
       ob.description ? h("p", { class: "desc" }, ob.description) : null,
-      ob.status === "error" ? h("pre", { class: "error" }, ob.error) : body,
+      ob.status === "error" ? h("pre", { class: "error" }, ob.error) : blind ? h("p", { class: "note" }, "対象のファイルがないため、このプロジェクトについては何も観測していません") : body,
       ob.tooLarge && ob.tooLarge.length
         ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`)
         : null,
