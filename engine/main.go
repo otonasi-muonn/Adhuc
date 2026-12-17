@@ -11,13 +11,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 )
 
 // EngineVersion identifies this build. SkillVersion changes whenever the
 // skill text changes, so an installed skill can tell it is out of date.
 const (
-	EngineVersion = "0.3.0"
+	EngineVersion = "0.3.1"
 	SkillVersion  = 3
 )
 
@@ -105,6 +106,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
+		// A soft target, not a cap: past it the garbage collector works harder.
+		// What the engine holds is bounded by the output limits (see isolate.go);
+		// this keeps garbage from piling up on top of it.
+		debug.SetMemoryLimit(parentMemoryTarget)
 		report, err := observe(*root, selection{only: idSet(*only), except: idSet(*except), project: *project}, Limits{Timeout: *timeout, MemoryMB: *memory})
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)

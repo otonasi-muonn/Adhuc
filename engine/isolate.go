@@ -73,7 +73,7 @@ type job struct {
 // RunAll runs observers in separate processes and returns results in the
 // input order. It never fails as a whole: each failure is that observer's.
 func RunAll(ws *Workspace, obs []Observer, limits Limits) []Result {
-	results := make([]Result, len(obs))
+	b := &budget{max: maxReportBytes, results: make([]Result, len(obs))}
 	sem := make(chan struct{}, parallel())
 	var wg sync.WaitGroup
 	for i, ob := range obs {
@@ -81,33 +81,42 @@ func RunAll(ws *Workspace, obs []Observer, limits Limits) []Result {
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			results[i] = runIsolated(ws, ob, limits)
+			b.add(i, runIsolated(ws, ob, limits))
 		}()
 	}
 	wg.Wait()
-	budget(results, maxReportBytes)
-	return results
+	return b.results
 }
 
-// budget keeps all results together under max bytes by leaving out the
-// largest ones, each replaced by an error that says so: one observer with a
-// huge result must not make the whole report too large to read or show.
-func budget(results []Result, max int) {
-	total := 0
-	for _, r := range results {
-		total += r.size
-	}
-	for total > max {
+// budget holds the results accepted so far: at most max bytes of them, so
+// the engine's own memory stays bounded however many observers return large
+// results. When one more would go over, the largest are left out (each
+// replaced by an error that says so) until the rest fit. Because the largest
+// go first, which results are left out does not depend on the order the
+// observers finish in (up to results of exactly equal size).
+type budget struct {
+	mu      sync.Mutex
+	max     int
+	total   int
+	results []Result
+}
+
+func (b *budget) add(i int, r Result) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.results[i] = r
+	b.total += r.size
+	for b.total > b.max {
 		big := 0
-		for i := range results {
-			if results[i].size > results[big].size {
-				big = i
+		for j := range b.results {
+			if b.results[j].size > b.results[big].size {
+				big = j
 			}
 		}
-		r := results[big]
-		total -= r.size
-		results[big] = Result{ID: r.ID, Source: r.Source, Path: r.Path, Title: r.Title, Status: "error", DurationMs: r.DurationMs,
-			Error:        fmt.Sprintf("its result (%d MB) was left out: the results of all observers together may be at most %d MB", (r.size+1<<20-1)>>20, max>>20),
+		r := b.results[big]
+		b.total -= r.size
+		b.results[big] = Result{ID: r.ID, Source: r.Source, Path: r.Path, Title: r.Title, Status: "error", DurationMs: r.DurationMs,
+			Error:        fmt.Sprintf("its result (%d MB) was left out: the results of all observers together may be at most %d MB", (r.size+1<<20-1)>>20, b.max>>20),
 			Observations: []Observation{}}
 	}
 }
@@ -169,10 +178,18 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 	case err != nil:
 		return fail("the observer process failed: %v %s", err, lastLines(stderr.String(), 5))
 	}
-	var res Result
-	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+	// The observations were checked against the standard in the child; here
+	// they are only passed on. Decoding them would multiply their size in
+	// memory (measured: 30 results of 15 MB took the engine to 814 MB).
+	var out struct {
+		Result
+		Observations json.RawMessage `json:"observations"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
 		return fail("the observer process returned something unreadable: %v", err)
 	}
+	res := out.Result
+	res.Observations, res.raw = nil, out.Observations
 	res.DurationMs = time.Since(start).Milliseconds()
 	res.size = stdout.Len()
 	res.PeakMemoryMB = int(mem.peak() >> 20)
@@ -269,3 +286,6 @@ func lastLines(s string, n int) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
+// parentMemoryTarget is the engine's own soft memory target (see run).
+const parentMemoryTarget = 128 << 20

@@ -516,16 +516,22 @@ async function newObserver() {
     validateInput: (v) =>
       !v || /[\\/:*?"<>|\s]/.test(v) || v.startsWith(".")
         ? "ファイル名に使えない文字が含まれています"
-        : fs.existsSync(path.join(scope.dir, `${v}.star`))
-          ? "同じ名前の観測があります"
+        : occupied(path.join(scope.dir, `${v}.star`))
+          ? "同じ名前の観測（またはファイル）があります"
           : undefined,
   });
   if (!id) {
     return;
   }
-  fs.mkdirSync(scope.dir, { recursive: true });
   const file = path.join(scope.dir, `${id}.star`);
-  fs.writeFileSync(file, placeholder(wish));
+  try {
+    const dir = observerDirForWriting(scope.dir, scope.project ? root : undefined);
+    // "wx": create a new file only, never write through an existing file or link.
+    fs.writeFileSync(path.join(dir, `${id}.star`), placeholder(wish), { flag: "wx" });
+  } catch (e) {
+    vscode.window.showErrorMessage(`Adhuc: 観測を作れませんでした：${(e as Error).message}`);
+    return;
+  }
   if (scope.project && !allowed && vscode.workspace.isTrusted) {
     await setPermission(root, "allowed");
   }
@@ -557,11 +563,52 @@ async function newObserver() {
   }
 }
 
+// Something is at p, even a link that points nowhere (fs.existsSync follows
+// links, and says no for those).
+function occupied(p: string): boolean {
+  return fs.lstatSync(p, { throwIfNoEntry: false }) !== undefined;
+}
+
+// The directory a new observer is written to, created if needed. In a
+// project it must stay inside the project: .adhuc comes with the repository,
+// and a link there (or at .adhuc/observers) must not make Adhuc write
+// somewhere else. Links that stay inside the project are followed, as the
+// engine does when it reads observers (os.Root).
+function observerDirForWriting(dir: string, project?: string): string {
+  if (!project) {
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  const base = fs.realpathSync.native(project);
+  let current = base;
+  for (const part of path.relative(project, dir).split(path.sep)) {
+    const next = path.join(current, part);
+    if (!occupied(next)) {
+      fs.mkdirSync(next);
+    }
+    let real: string;
+    try {
+      real = fs.realpathSync.native(next);
+    } catch {
+      throw new Error(`${next} は存在しない場所へのリンクです`);
+    }
+    const rel = path.relative(base, real);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`${next} はプロジェクトの外（${real}）を指しているため、書き込みません`);
+    }
+    if (!fs.statSync(real).isDirectory()) {
+      throw new Error(`${next} はフォルダーではありません`);
+    }
+    current = real;
+  }
+  return current;
+}
+
 function suggestId(wish: string, dir: string): string {
   const words = wish.toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const base = words.slice(0, 3).join("_") || "observer";
   let id = base;
-  for (let i = 2; fs.existsSync(path.join(dir, `${id}.star`)); i++) {
+  for (let i = 2; occupied(path.join(dir, `${id}.star`)); i++) {
     id = `${base}_${i}`;
   }
   return id;

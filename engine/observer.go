@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -138,6 +139,21 @@ type Result struct {
 	PeakMemoryMB int `json:"peakMemoryMB,omitempty"`
 	// size is the result's size as the observer process sent it (see budget).
 	size int
+	// raw holds the observations as the observer process sent them, when the
+	// engine passes them on without decoding (see runIsolated).
+	raw json.RawMessage
+}
+
+// MarshalJSON writes raw observations as they are.
+func (r Result) MarshalJSON() ([]byte, error) {
+	type plain Result
+	if r.raw == nil {
+		return json.Marshal(plain(r))
+	}
+	return json.Marshal(struct {
+		plain
+		Observations json.RawMessage `json:"observations"`
+	}{plain(r), r.raw})
 }
 
 // What an observer prints and the errors it causes are bounded like its results.

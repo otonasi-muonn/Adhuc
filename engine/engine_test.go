@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,7 +158,7 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 	}
 	for _, r := range results {
 		if r.ID == "good" {
-			if r.Status != "ok" || r.Observations[0]["value"] != float64(1) || len(r.Logs) != 1 {
+			if obs := observationsOf(t, r); r.Status != "ok" || obs[0]["value"] != float64(1) || len(r.Logs) != 1 {
 				t.Errorf("good observer was affected: %+v", r)
 			}
 			continue
@@ -436,9 +437,33 @@ func TestOutputIsBounded(t *testing.T) {
 		t.Errorf("flood: want an output limit error, got status=%s error=%q", out[0].Status, out[0].Error)
 	}
 
-	results := []Result{{ID: "a", size: 10}, {ID: "b", size: 30}, {ID: "c", size: 5}}
-	budget(results, 20)
-	if results[1].Status != "error" || results[0].Status == "error" || results[2].Status == "error" {
-		t.Errorf("only the largest result should be left out, got %+v", results)
+	// All results together stay under the budget while they arrive (so the
+	// engine never holds more), and which ones are left out does not depend
+	// on the order observers finish in.
+	sizes := []int{12, 9, 5}
+	for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 2, 0}} {
+		b := &budget{max: 20, results: make([]Result, len(sizes))}
+		for _, i := range order {
+			b.add(i, Result{ID: fmt.Sprint(i), Status: "ok", size: sizes[i]})
+			if b.total > b.max {
+				t.Fatalf("order %v: holding %d bytes, over the budget", order, b.total)
+			}
+		}
+		if b.results[0].Status != "error" || b.results[1].Status != "ok" || b.results[2].Status != "ok" {
+			t.Errorf("order %v: only the largest result should be left out, got %+v", order, b.results)
+		}
 	}
+}
+
+// observationsOf decodes the observations the engine passed on undecoded.
+func observationsOf(t *testing.T, r Result) []Observation {
+	t.Helper()
+	if r.raw == nil {
+		return r.Observations
+	}
+	var obs []Observation
+	if err := json.Unmarshal(r.raw, &obs); err != nil {
+		t.Fatal(err)
+	}
+	return obs
 }

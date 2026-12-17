@@ -75,7 +75,7 @@ export async function run() {
   //    observers: until then they are listed, not run, and cannot replace a
   //    builtin.
   const w = vscode.window as any;
-  const original = { pick: w.showQuickPick, warn: w.showWarningMessage, info: w.showInformationMessage, input: w.showInputBox };
+  const original = { pick: w.showQuickPick, warn: w.showWarningMessage, info: w.showInformationMessage, input: w.showInputBox, error: w.showErrorMessage };
   const restore = () => Object.assign(w, { showQuickPick: original.pick, showWarningMessage: original.warn, showInformationMessage: original.info, showInputBox: original.input });
   let asked: Snapshot | undefined;
   w.showInformationMessage = async (message: string) => {
@@ -210,4 +210,27 @@ def observe():
     return !s.running && s.report && !s.report.observers.some((o) => o.source === "project") && s.report.pending?.some((p) => p.id === "todo");
   });
   assert.strictEqual(observer("loc")?.status, "ok");
+
+  // 9. A repository decides what .adhuc is. If it is a link to somewhere else,
+  //    "+" must not create anything there.
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "adhuc-outside-"));
+  fs.renameSync(path.join(project, ".adhuc"), path.join(project, ".adhuc-moved"));
+  fs.symlinkSync(outside, path.join(project, ".adhuc"), process.platform === "win32" ? "junction" : "dir");
+  const steps = ["何か", "escape_test"];
+  let refused = "";
+  Object.assign(w, {
+    showInputBox: async () => steps.shift(),
+    showQuickPick: async (items: any[]) => items[0],
+    showInformationMessage: async () => undefined,
+    showErrorMessage: async (m: string) => ((refused = m), undefined),
+  });
+  try {
+    await vscode.commands.executeCommand("adhuc.newObserver");
+  } finally {
+    restore();
+    w.showErrorMessage = original.error;
+  }
+  assert.deepStrictEqual(fs.readdirSync(outside), [], "nothing was written outside the project");
+  assert.match(refused, /プロジェクトの外/, "the user is told why");
 }
+
