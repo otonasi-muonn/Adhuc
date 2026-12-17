@@ -2,7 +2,7 @@
   "name": "adhuc",
   "displayName": "Adhuc",
   "description": "コードを、みせものに。プロジェクトを一枚の地図として見せ、知りたいことを「観測」として後から足せる。— See your codebase as a living map, and add what you want to watch.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "otonasi-muonn",
   "license": "MIT",
   "icon": "images/icon.png",

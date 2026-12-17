@@ -1,5 +1,13 @@
 # 変更履歴
 
+## 0.2.0 — Preview
+
+通常のリリースとして公開しました。機能は 0.1.0 と同じです。
+
+VS Code Marketplace の「Install」ボタンや `code --install-extension otonasi-muonn.adhuc` で、そのままインストールできるようになりました（0.1.0 は Pre-release 版だけだったため、追加の手順が必要でした）。
+
+できることは [0.1.0 の変更履歴](https://github.com/otonasi-muonn/Adhuc/blob/main/CHANGELOG.md#010--preview)、Preview 版の制約は [README](https://github.com/otonasi-muonn/Adhuc#preview-版の制約) を参照してください。
+
 ## 0.1.0 — Preview
 
 最初の公開版です。

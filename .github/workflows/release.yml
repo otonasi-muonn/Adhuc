@@ -94,9 +94,12 @@ jobs:
           awk -v v="$VERSION" '/^## /{p = index($0, "## " v) == 1; next} p' CHANGELOG.md > notes.md
           notes=(--notes-file notes.md)
           if ! grep -q '[^[:space:]]' notes.md; then notes=(--generate-notes); fi
+          # "Preview" follows the product's "preview" flag in package.json;
+          # whether it is a pre-release follows the version number.
           title="Adhuc $VERSION"
+          if [ "$(node -p "require('./extension/package.json').preview === true")" = "true" ]; then title="$title Preview"; fi
           flags=()
-          if [ "$PRERELEASE" = "true" ]; then title="$title Preview"; flags+=(--prerelease); fi
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
           (cd dist && sha256sum *.vsix > SHA256SUMS.txt)
           gh release create "$TAG" dist/*.vsix dist/SHA256SUMS.txt --verify-tag --title "$title" "${notes[@]}" "${flags[@]}"
 
