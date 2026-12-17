@@ -5,3 +5,5 @@ node_modules/**
 scripts/**
 tsconfig.json
 *.vsix
+bin/adhuc
+bin/adhuc.exe

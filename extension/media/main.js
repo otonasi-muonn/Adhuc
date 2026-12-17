@@ -611,12 +611,65 @@
       ob.tooLarge && ob.tooLarge.length ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`) : null,
       ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
       h("p", { class: "facts", title: "files() が返したファイル数と read() したファイル数。何を見たかの情報で、成否の判定ではありません" }, facts.join(" · ")),
+      ob.source === "project"
+        ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "このプロジェクトの観測を実行しないようにする"))
+        : null,
+    );
+  }
+
+  // ---- the project's own observers, until the user allows them -----------------
+
+  const PROJECT = "__project__";
+
+  function projectView(report) {
+    const pending = report.pending || [];
+    const p = state.project || { permission: "undecided", trusted: true };
+    const post = (type) => () => vscode.postMessage({ type });
+    const actions = p.trusted
+      ? [h("button", { onclick: post("allowProject") }, "許可して実行"), p.permission === "undecided" ? h("button", { class: "secondary", onclick: post("disallowProject") }, "許可しない") : null]
+      : [h("button", { class: "secondary", onclick: post("manageTrust") }, "ワークスペースの信頼を管理")];
+    return h(
+      "article",
+      { class: "details" },
+      h("header", {}, h("h2", {}, "このプロジェクトの観測"), h("span", { class: "badge project" }, SOURCE.project)),
+      h(
+        "p",
+        { class: "desc" },
+        `このリポジトリには観測プログラムが ${pending.length} 個含まれています。リポジトリと一緒に届いたものなので、許可するまで実行しません。組み込みと自分の観測はそのまま使えます。`,
+      ),
+      !p.trusted ? h("p", { class: "note" }, "VS Code の制限モードで開いているため、許可の有無にかかわらず実行しません。") : null,
+      p.trusted && p.permission === "denied" ? h("p", { class: "note" }, "以前に「許可しない」を選んでいます。") : null,
+      h(
+        "ul",
+        { class: "items" },
+        pending.map((o) =>
+          h("li", { class: "item" }, h("div", { class: "item-main" }, h("button", { class: "link item-label", title: o.path, onclick: () => vscode.postMessage({ type: "openObserver", path: o.path }) }, `${o.id}.star`))),
+        ),
+      ),
+      h("div", { class: "actions" }, actions),
+      h(
+        "p",
+        { class: "facts" },
+        "観測は、ファイルを読むことしかできない隔離された環境で、時間とメモリの上限つきで動きます。許可はこのフォルダーに記録され、あとから追加・変更された観測にも適用されます。",
+      ),
+    );
+  }
+
+  function projectTile(report) {
+    const n = (report.pending || []).length;
+    if (!n) return null;
+    const trusted = !state.project || state.project.trusted;
+    return h(
+      "button",
+      { class: `tile pending ${ui.lens === PROJECT ? "on" : ""}`, title: "このプロジェクトに含まれる観測（まだ実行していません）", onclick: () => select(PROJECT) },
+      h("span", { class: "tile-title" }, "プロジェクトの観測"),
+      h("span", { class: "tile-value" }, fmt(n), h("span", { class: "tile-state" }, trusted ? "　未許可" : "　制限モード")),
     );
   }
 
   // ---- shelf ------------------------------------------------------------------
 
-  function shelf(lenses) {
+  function shelf(lenses, report) {
     return h(
       "nav",
       { class: "shelf", "aria-label": "観測" },
@@ -639,6 +692,7 @@
           L.spatial ? h("span", { class: "tile-mark", title: "地図に表示できます" }, "◎") : null,
         );
       }),
+      projectTile(report),
       h("button", { class: "tile add", title: "観測を追加", onclick: () => vscode.postMessage({ type: "newObserver" }) }, "＋"),
     );
   }
@@ -682,6 +736,10 @@
     }
 
     const lenses = order(report.observers).map(lens);
+    if (ui.lens === PROJECT && (report.pending || []).length) {
+      app.replaceChildren(header, error || "", h("div", { class: "stage" }, h("main", { class: "home wide" }, h("section", { class: "side" }, projectView(report)))), shelf(lenses, report));
+      return;
+    }
     let L = lenses.find((x) => x.ob.id === ui.lens);
     if (!L) {
       L = lenses.find((x) => x.spatial) || lenses[0];
@@ -708,13 +766,13 @@
       const holder = h("div", { class: "map-holder" });
       main = h("main", { class: "home" }, h("section", { class: "map-area" }, crumbs, holder), h("aside", { class: "side" }, L ? details(L) : null));
       stage.append(main);
-      app.replaceChildren(header, error || "", stage, shelf(lenses));
+      app.replaceChildren(header, error || "", stage, shelf(lenses, report));
       mountMap(holder);
       setGeometry(layout(report, L && L.spatial ? L : null));
     } else {
       main = h("main", { class: "home wide" }, h("section", { class: "side" }, details(L)));
       stage.append(main);
-      app.replaceChildren(header, error || "", stage, shelf(lenses));
+      app.replaceChildren(header, error || "", stage, shelf(lenses, report));
     }
     const side = document.querySelector(".side");
     if (side && keepScroll) side.scrollTop = scroll;
@@ -730,7 +788,7 @@
   window.addEventListener("keydown", (ev) => {
     if (!state || !state.report || ev.target.closest("input, textarea")) return;
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-    const ids = order(state.report.observers).map((o) => o.id);
+    const ids = order(state.report.observers).map((o) => o.id).concat((state.report.pending || []).length ? [PROJECT] : []);
     const i = ids.indexOf(ui.lens);
     select(ids[(i + (ev.key === "ArrowRight" ? 1 : ids.length - 1)) % ids.length]);
     ev.preventDefault();
@@ -738,6 +796,10 @@
 
   window.addEventListener("message", (ev) => {
     const msg = ev.data;
+    if (msg.type === "show") {
+      select(msg.lens);
+      return;
+    }
     if (msg.type !== "state") return;
     if (msg.generation !== lastGeneration && state && state.report) {
       previous = state.report;

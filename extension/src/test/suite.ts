@@ -33,7 +33,10 @@ type Snapshot = {
   running: boolean;
   generation: number;
   error?: string;
-  report?: { observers: { id: string; source: string; status: string; error?: string; observations: any[] }[] };
+  report?: {
+    observers: { id: string; source: string; status: string; error?: string; reason?: string; observations: any[] }[];
+    pending?: { id: string; path: string }[];
+  };
 };
 
 async function until<T>(what: string, check: () => T | undefined | false, timeoutMs = 30000): Promise<T> {
@@ -67,13 +70,35 @@ export async function run() {
   const deps = await until("dependencies observer", () => observer("dependencies"));
   assert.strictEqual(deps.observations[0].value, 1, "react is the only dependency");
 
-  // 2. An observer is added by writing a file, nothing else.
+  // 2. An observer is added by writing a file, nothing else. It is part of
+  //    the project, so Adhuc first asks whether to run the project's
+  //    observers: until then they are listed, not run, and cannot replace a
+  //    builtin.
+  const w = vscode.window as any;
+  const original = { pick: w.showQuickPick, warn: w.showWarningMessage, info: w.showInformationMessage, input: w.showInputBox };
+  const restore = () => Object.assign(w, { showQuickPick: original.pick, showWarningMessage: original.warn, showInformationMessage: original.info, showInputBox: original.input });
+  let asked: Snapshot | undefined;
+  w.showInformationMessage = async (message: string) => {
+    if (message.includes("実行を許可しますか")) {
+      asked = JSON.parse(JSON.stringify(api.snapshot()));
+      return "許可する";
+    }
+    return undefined;
+  };
   const dir = path.join(project, ".adhuc", "observers");
   fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "loc.star"), 'def observe():\n    return {"kind": "metric", "value": "from the repository"}\n');
   fs.writeFileSync(path.join(dir, "todo.star"), TODO_OBSERVER);
+  const todo = await until("added observer, once allowed", () => observer("todo"));
+  restore();
+  assert.ok(asked, "the user is asked before the project's observers run");
+  assert.deepStrictEqual(asked.report?.pending?.map((p) => p.id).sort(), ["loc", "todo"]);
+  assert.ok(!asked.report?.observers.some((o) => o.id === "todo"), "nothing from the project ran before the answer");
+  assert.strictEqual(asked.report?.observers.find((o) => o.id === "loc")?.source, "builtin", "a project observer cannot replace a builtin before the answer");
+  assert.strictEqual(observer("loc")?.source, "project", "once allowed, the project's observers run as written");
+  fs.rmSync(path.join(dir, "loc.star"));
 
   // 3. It appears in Adhuc; its warnings, and only those, become VS Code problems.
-  const todo = await until("added observer", () => observer("todo"));
   assert.strictEqual(todo.status, "ok", todo.error);
   assert.strictEqual(todo.source, "project");
   assert.strictEqual(todo.observations[0].value, 1);
@@ -110,6 +135,35 @@ export async function run() {
   // 6. The panel opens.
   await vscode.commands.executeCommand("adhuc.open");
 
+  // 6b. "+" turns a wish into a placeholder that is on the shelf at once, and
+  //     a request any agent can follow on the clipboard.
+  const inputs = ["各ファイルの FIXME の数", "fixme_count"];
+  Object.assign(w, { showInputBox: async () => inputs.shift(), showQuickPick: async (items: any[]) => items[0], showInformationMessage: async () => undefined });
+  try {
+    await vscode.commands.executeCommand("adhuc.newObserver");
+  } finally {
+    restore();
+  }
+  const wished = path.join(dir, "fixme_count.star");
+  const request = await vscode.env.clipboard.readText();
+  // (VS Code may spell the drive letter in lower case.)
+  assert.ok(request.includes("各ファイルの FIXME の数") && request.toLowerCase().includes(wished.toLowerCase()), request);
+  assert.match(request, /guide/, "the request says where the spec is, with or without the skill");
+  assert.match(request, /--only fixme_count/, "the request says how to check the observer");
+  const waiting = await until("placeholder on the shelf", () => observer("fixme_count"));
+  assert.strictEqual(waiting.status, "skipped", "the placeholder is shown as not written yet, not as zero");
+
+  // 6c. An agent writes the observer into the placeholder; it replaces it.
+  fs.writeFileSync(wished, `title = "FIXME"
+
+def observe():
+    n = 0
+    for p in files("*.ts"):
+        n += read(p).count("FIXME")
+    return {"kind": "metric", "value": n}
+`);
+  await until("the written observer replaces the placeholder", () => observer("fixme_count")?.status === "ok");
+
   // 7. Setting up AI agents writes the CLI and the skill only once the user
   //    confirms, from the same engine build, and a skill Adhuc did not write is
   //    moved aside, never overwritten in place. (The home directory is a
@@ -120,8 +174,6 @@ export async function run() {
   fs.mkdirSync(foreign, { recursive: true });
   fs.writeFileSync(path.join(foreign, "SKILL.md"), "someone else's skill\n");
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
-  const w = vscode.window as any;
-  const original = { pick: w.showQuickPick, warn: w.showWarningMessage, info: w.showInformationMessage };
   let confirmation = "";
   try {
     w.showQuickPick = async (items: any[]) => items;
@@ -129,7 +181,7 @@ export async function run() {
     w.showInformationMessage = async () => undefined;
     await vscode.commands.executeCommand("adhuc.setupAgents");
   } finally {
-    Object.assign(w, { showQuickPick: original.pick, showWarningMessage: original.warn, showInformationMessage: original.info });
+    restore();
   }
   const cli = path.join(process.env.ADHUC_HOME!, "bin", process.platform === "win32" ? "adhuc.exe" : "adhuc");
   assert.match(confirmation, /SKILL\.md/, "the user is shown what will be written");
@@ -144,5 +196,18 @@ export async function run() {
     backups.some((b) => fs.readFileSync(path.join(process.env.ADHUC_HOME!, "backup", b, "SKILL.md"), "utf8").includes("someone else's")),
     "the foreign skill was kept in the backup",
   );
-}
 
+  // 8. The permission can be taken back: the project's observers stop, the
+  //    others keep running.
+  w.showInformationMessage = async () => undefined;
+  try {
+    await vscode.commands.executeCommand("adhuc.disallowProjectObservers");
+  } finally {
+    restore();
+  }
+  await until("project observers stopped", () => {
+    const s = api.snapshot();
+    return !s.running && s.report && !s.report.observers.some((o) => o.source === "project") && s.report.pending?.some((p) => p.id === "todo");
+  });
+  assert.strictEqual(observer("loc")?.status, "ok");
+}

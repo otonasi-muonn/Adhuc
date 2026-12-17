@@ -16,6 +16,7 @@ interface Report {
   files: { path: string; size: number }[];
   dirs: { user?: string; project: string };
   observers: ObserverResult[];
+  pending?: { id: string; path: string }[]; // the project's own observers, found but not run
 }
 
 interface ObserverResult {
@@ -45,6 +46,7 @@ interface ViewState {
   generation: number; // increases with every new report
   report?: Report;
   error?: string;
+  project?: { permission: Permission | "undecided"; trusted: boolean };
 }
 
 const REFRESH_DELAY_MS = 800;
@@ -63,6 +65,84 @@ let timer: NodeJS.Timeout | undefined;
 // observer must not take a CPU on each save.
 const held = new Map<string, { key: string; result: ObserverResult }>();
 const LIMIT_HIT = /timed out after|used more than \d+ MB/;
+
+// ---- running a project's own observers ---------------------------------------
+//
+// Observers in <project>/.adhuc/observers come with the repository. Adhuc runs
+// them only once the user has allowed that project; builtin and user
+// observers always run. The answer is kept in VS Code's global state, which
+// nothing in a repository can write, and it covers later additions and
+// changes to that project's observers. VS Code's Restricted Mode keeps them
+// off regardless. Workspace Trust alone is not the permission: trusting a
+// parent folder trusts every repository later cloned under it.
+
+type Permission = "allowed" | "denied";
+const PERMISSIONS = "adhuc.projectPermissions";
+const PROJECT_LENS = "__project__";
+let askedThisSession = false;
+
+function projectKey(root: string): string {
+  let p = root;
+  try {
+    p = fs.realpathSync.native(root);
+  } catch {
+    // keep the path as given
+  }
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+function permission(root: string): Permission | undefined {
+  return context.globalState.get<Record<string, Permission>>(PERMISSIONS, {})[projectKey(root)];
+}
+
+async function setPermission(root: string, p: Permission) {
+  const all = { ...context.globalState.get<Record<string, Permission>>(PERMISSIONS, {}) };
+  all[projectKey(root)] = p;
+  await context.globalState.update(PERMISSIONS, all);
+}
+
+function projectAllowed(root: string): boolean {
+  return vscode.workspace.isTrusted && permission(root) === "allowed";
+}
+
+async function allowProject() {
+  const root = workspaceRoot();
+  if (root) {
+    await setPermission(root, "allowed");
+    await refresh(true);
+  }
+}
+
+async function disallowProject() {
+  const root = workspaceRoot();
+  if (root) {
+    await setPermission(root, "denied");
+    await refresh(true);
+    vscode.window.showInformationMessage("Adhuc: このプロジェクトに含まれる観測は実行しません（組み込みと自分の観測はそのまま使えます）。");
+  }
+}
+
+// Asked once, when a project with observers is first observed. Dismissing the
+// question leaves it undecided (asked again next session); either answer is
+// remembered, and can be changed from the panel or the command palette.
+async function askPermission(pending: { id: string }[]) {
+  askedThisSession = true;
+  const names = pending.slice(0, 3).map((p) => p.id).join("、") + (pending.length > 3 ? " など" : "");
+  const choice = await vscode.window.showInformationMessage(
+    `Adhuc: このプロジェクトには観測プログラムが ${pending.length} 個含まれています（${names}）。実行を許可しますか？ 許可しなくても標準の観測は使えます。`,
+    "許可する",
+    "許可しない",
+    "内容を見る",
+  );
+  if (choice === "許可する") {
+    await allowProject();
+  } else if (choice === "許可しない") {
+    await disallowProject();
+  } else if (choice === "内容を見る") {
+    openPanel();
+    panel?.webview.postMessage({ type: "show", lens: PROJECT_LENS });
+  }
+}
 
 export function activate(ctx: vscode.ExtensionContext) {
   context = ctx;
@@ -101,10 +181,18 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand("adhuc.refresh", () => refresh(true)),
     vscode.commands.registerCommand("adhuc.newObserver", newObserver),
     vscode.commands.registerCommand("adhuc.setupAgents", () => setupAgents(false)),
+    vscode.commands.registerCommand("adhuc.allowProjectObservers", allowProject),
+    vscode.commands.registerCommand("adhuc.disallowProjectObservers", disallowProject),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => refresh(false)),
   );
 
   refresh(false);
   offerAgentUpdate();
+  // Right after installation, show Adhuc once instead of waiting to be found.
+  if (workspaceRoot() && !ctx.globalState.get("adhuc.welcomed")) {
+    ctx.globalState.update("adhuc.welcomed", true);
+    openPanel();
+  }
   // Read-only view of the current state, used by the integration test.
   return { snapshot: (): ViewState => state };
 }
@@ -134,12 +222,31 @@ function enginePath(): string {
   if (configured) {
     return configured;
   }
-  return path.join(context.extensionPath, "bin", EXE);
+  return bundledEngine();
+}
+
+// A packaged extension carries the engine for every platform
+// (bin/<platform>-<arch>/); a development build has only this machine's (bin/).
+function bundledEngine(): string {
+  const specific = path.join(context.extensionPath, "bin", `${process.platform}-${process.arch}`, EXE);
+  if (!fs.existsSync(specific)) {
+    return path.join(context.extensionPath, "bin", EXE);
+  }
+  if (process.platform !== "win32") {
+    // Packaged on Windows, the binaries lose their executable bit.
+    try {
+      fs.accessSync(specific, fs.constants.X_OK);
+    } catch {
+      fs.chmodSync(specific, 0o755);
+    }
+  }
+  return specific;
 }
 
 function engine(args: string[], exe = enginePath()): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(exe, args, { maxBuffer: 256 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+    // The engine bounds its report (32 MB of results plus the file list).
+    execFile(exe, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(stderr.trim() || err.message));
       } else {
@@ -190,6 +297,10 @@ async function refresh(manual: boolean) {
   setState({ ...state, running: true });
   try {
     const args = ["run", "--root", root, "--files"];
+    const allowed = projectAllowed(root);
+    if (allowed) {
+      args.push("--project");
+    }
     if (held.size) {
       args.push("--except", [...held.keys()].join(","));
     }
@@ -205,7 +316,17 @@ async function refresh(manual: boolean) {
       }
     }
     publishDiagnostics(report);
-    setState({ type: "state", running: false, report, generation: state.generation + 1 });
+    const decided = permission(root);
+    setState({
+      type: "state",
+      running: false,
+      report,
+      generation: state.generation + 1,
+      project: { permission: decided ?? "undecided", trusted: vscode.workspace.isTrusted },
+    });
+    if (report.pending?.length && !decided && vscode.workspace.isTrusted && !askedThisSession) {
+      askPermission(report.pending);
+    }
   } catch (e) {
     setState({ ...state, running: false, error: String((e as Error).message ?? e) });
   } finally {
@@ -313,6 +434,15 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
     case "newObserver":
       newObserver();
       break;
+    case "allowProject":
+      allowProject();
+      break;
+    case "disallowProject":
+      disallowProject();
+      break;
+    case "manageTrust":
+      vscode.commands.executeCommand("workbench.trust.manage");
+      break;
     case "openFile": {
       const report = state.report;
       if (report && msg.path && reportedPaths(report).has(msg.path)) {
@@ -328,7 +458,7 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
     }
     case "openObserver": {
       // Only files the engine itself reported as observers may be opened.
-      const known = state.report?.observers.some((o) => o.path && o.path === msg.path);
+      const known = [...(state.report?.observers ?? []), ...(state.report?.pending ?? [])].some((o) => o.path && o.path === msg.path);
       if (known && msg.path) {
         await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: vscode.ViewColumn.One });
       }
@@ -352,24 +482,36 @@ async function newObserver() {
   }
   const wish = await vscode.window.showInputBox({
     title: "Adhuc: 何を見たいですか",
+    // Stays open while the user looks at the code or another window.
+    ignoreFocusOut: true,
     placeHolder: "例：各ファイルの TODO の数 / API のエンドポイント一覧 / 100 行を超える React コンポーネント",
     validateInput: (v) => (v.trim() ? undefined : "見たいことを書いてください"),
   });
   if (!wish) {
     return;
   }
+  // Writing an observer into this project is the user's own act, so it also
+  // allows the project's observers to run (said here, not asked again).
+  const allowed = projectAllowed(root);
+  const others = state.report?.pending?.length ?? 0;
+  const projectNote = allowed
+    ? undefined
+    : !vscode.workspace.isTrusted
+      ? "VS Code の制限モード中は実行されません"
+      : `このプロジェクトの観測の実行を許可します${others ? `（すでにある ${others} 個も実行されます）` : ""}`;
   const scope = await vscode.window.showQuickPick(
     [
-      { label: "このプロジェクト", description: ".adhuc/observers（リポジトリと一緒に共有）", dir: path.join(root, ".adhuc", "observers") },
-      { label: "すべてのプロジェクト", description: userObserverDir(), dir: userObserverDir() },
+      { label: "このプロジェクト", description: ".adhuc/observers（リポジトリと一緒に共有）", detail: projectNote, dir: path.join(root, ".adhuc", "observers"), project: true },
+      { label: "すべてのプロジェクト", description: userObserverDir(), dir: userObserverDir(), project: false },
     ],
-    { title: "Adhuc: どこで使いますか" },
+    { title: "Adhuc: どこで使いますか", ignoreFocusOut: true },
   );
   if (!scope) {
     return;
   }
   const id = await vscode.window.showInputBox({
     title: "Adhuc: 観測の名前（ファイル名）",
+    ignoreFocusOut: true,
     value: suggestId(wish, scope.dir),
     validateInput: (v) =>
       !v || /[\\/:*?"<>|\s]/.test(v) || v.startsWith(".")
@@ -384,13 +526,22 @@ async function newObserver() {
   fs.mkdirSync(scope.dir, { recursive: true });
   const file = path.join(scope.dir, `${id}.star`);
   fs.writeFileSync(file, placeholder(wish));
+  if (scope.project && !allowed && vscode.workspace.isTrusted) {
+    await setPermission(root, "allowed");
+  }
+  refresh(false);
 
+  // The request has to work for any agent, with or without the skill.
+  const cli = fs.existsSync(cliPath()) ? cliPath() : enginePath();
   const request = [
-    "Adhuc で次のことを見られるようにしてください（adhuc スキルを使ってください）。",
+    "Adhuc で次のことを見られるようにしてください。",
     "",
     `見たいこと：${wish}`,
     `観測プログラム：${file}（作成待ちの雛形を書き換えてください）`,
     `プロジェクト：${root}`,
+    "",
+    `書き方は adhuc スキル、または \`"${cli}" guide\` の説明に従ってください。`,
+    `確認：\`"${cli}" run --root "${root}" --only ${id}\` の observers[0].status が "ok" になるまで直してください。`,
   ].join("\n");
   await vscode.env.clipboard.writeText(request);
   const installed = agentTargets().some((t) => t.state === "installed" || t.state === "outdated");
@@ -541,7 +692,7 @@ async function setupAgents(updateOnly: boolean) {
 
 function installCli(dest: string) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const src = path.join(context.extensionPath, "bin", EXE);
+  const src = bundledEngine();
   const tmp = `${dest}.new`;
   fs.copyFileSync(src, tmp);
   if (fs.existsSync(dest)) {

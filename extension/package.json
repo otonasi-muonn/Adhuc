@@ -19,8 +19,11 @@
   "main": "./out/extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": false,
-      "description": "Adhuc はフォルダを開くと、そのプロジェクトの .adhuc/observers にある観測プログラムを実行します。"
+      "supported": "limited",
+      "description": "制限モードでは、プロジェクトに含まれる観測プログラム（.adhuc/observers）は実行しません。組み込みと自分の観測は使えます。",
+      "restrictedConfigurations": [
+        "adhuc.enginePath"
+      ]
     },
     "virtualWorkspaces": false
   },
@@ -45,6 +48,16 @@
         "command": "adhuc.setupAgents",
         "title": "Set Up for AI Agents",
         "category": "Adhuc"
+      },
+      {
+        "command": "adhuc.allowProjectObservers",
+        "title": "Allow This Project's Observers",
+        "category": "Adhuc"
+      },
+      {
+        "command": "adhuc.disallowProjectObservers",
+        "title": "Disallow This Project's Observers",
+        "category": "Adhuc"
       }
     ],
     "configuration": {
@@ -64,12 +77,14 @@
     "compile": "tsc -p .",
     "build": "npm run build:engine && npm run compile",
     "watch": "tsc -watch -p .",
-    "test": "npm run build && node out/test/runTest.js"
+    "test": "npm run build && node out/test/runTest.js",
+    "package": "node scripts/build-engine.js --all && npm run compile && vsce package --skip-license --allow-missing-repository -o adhuc.vsix"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
     "@types/vscode": "^1.90.0",
     "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "^5.9.3"
   }
 }

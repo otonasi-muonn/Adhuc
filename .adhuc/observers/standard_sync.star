@@ -29,8 +29,8 @@ def observe():
         rows.append(row)
 
     return [
+        {"kind": "metric", "label": "不一致", "value": len(problems), "unit": "件"},
         {"kind": "metric", "label": "kind", "value": len(kinds)},
-        {"kind": "metric", "label": "不一致", "value": len(problems)},
         {"kind": "table", "columns": ["kind"] + [p[0] for p in PLACES], "rows": rows},
         {"kind": "items", "label": "揃っていない箇所", "items": problems},
     ]
