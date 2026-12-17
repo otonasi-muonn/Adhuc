@@ -1,0 +1,62 @@
+{
+  "name": "adhuc",
+  "displayName": "Adhuc",
+  "description": "Code into Magic, Logic into Art. 使うほど、自分のコードの見方が育っていく。",
+  "version": "0.0.1",
+  "publisher": "otonasi-muonn",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "adhuc.open",
+        "title": "Open",
+        "category": "Adhuc"
+      },
+      {
+        "command": "adhuc.refresh",
+        "title": "Observe Again",
+        "category": "Adhuc"
+      },
+      {
+        "command": "adhuc.newObserver",
+        "title": "New Observer",
+        "category": "Adhuc"
+      }
+    ],
+    "configuration": {
+      "title": "Adhuc",
+      "properties": {
+        "adhuc.enginePath": {
+          "type": "string",
+          "default": "",
+          "description": "adhuc エンジンの実行ファイルのパス。空なら拡張機能に同梱されたものを使う。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:engine": "node scripts/build-engine.js",
+    "compile": "tsc -p .",
+    "build": "npm run build:engine && npm run compile",
+    "watch": "tsc -watch -p .",
+    "test": "npm run build && node out/test/runTest.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^3.1.0",
+    "typescript": "^5.9.3"
+  }
+}

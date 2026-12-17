@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -33,8 +32,6 @@ type ObserverDir struct {
 	Source string
 	Dir    string
 }
-
-var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Discover lists observers from the builtins and then each dir in order.
 // Observers in later dirs replace earlier ones with the same ID.
@@ -65,7 +62,7 @@ func Discover(dirs []ObserverDir) ([]Observer, error) {
 		}
 		for _, e := range entries {
 			id, ok := strings.CutSuffix(e.Name(), ".star")
-			if !ok || e.IsDir() || !idPattern.MatchString(id) {
+			if !ok || e.IsDir() || id == "" {
 				continue
 			}
 			p := filepath.Join(d.Dir, e.Name())
