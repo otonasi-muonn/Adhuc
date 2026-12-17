@@ -170,21 +170,26 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 func TestStandardValidation(t *testing.T) {
 	dir := project(t, map[string]string{"a.go": "x\n", "src/a.go": "x\n", ".gitignore": ".env\n", ".env": "T=1\n"})
 	invalid := map[string]string{
-		`{"kind": "pie", "value": 1}`:                                             `kind: must be one of`,
-		`{"kind": "metric", "value": 1, "lable": "x"}`:                            `unknown field "lable"`,
-		`{"kind": "metric", "value": [1]}`:                                        `value: must be a number or a string`,
-		`{"kind": "bars", "items": [{"label": "a", "value": "3"}]}`:               `items[0].value: must be a number`,
-		`{"kind": "bars", "items": [{"label": "a", "value": 1, "path": "../x"}]}`: `items[0].path`,
+		`{"kind": "pie", "value": 1}`:                                              `kind: must be one of`,
+		`{"kind": "bars", "items": []}`:                                            `replaced by "items"`,
+		`{"kind": "metric", "value": 1, "lable": "x"}`:                             `unknown field "lable"`,
+		`{"kind": "metric", "value": [1]}`:                                         `value: must be a number or a string`,
+		`{"kind": "items", "items": [{"label": "a", "value": "3"}]}`:               `items[0].value: must be a number`,
+		`{"kind": "items", "items": [{"value": 3}]}`:                               `items[0].label: required`,
+		`{"kind": "items", "items": [{"label": "a", "value": 1, "path": "../x"}]}`: `items[0].path`,
+		// One list, one meaning: values are all there or not at all.
+		`{"kind": "items", "items": [{"label": "a", "value": 1}, {"label": "b"}]}`: `items[1].value: either every item has a value or none does`,
 		// Output paths have the same scope as read(): no ignored or invisible files.
-		`{"kind": "findings", "items": [{"message": "m", "path": ".env"}]}`:        `not a file in this workspace`,
-		`{"kind": "findings", "items": [{"message": "m", "path": ".git/config"}]}`: `not a file in this workspace`,
-		`{"kind": "findings", "items": [{"message": "m", "path": "C:/x.go"}]}`:     `not a file in this workspace`,
-		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:                `rows[0]: must be a list of 2 values`,
-		`{"kind": "findings", "items": [{"message": "m", "severity": "fatal"}]}`:   `severity`,
-		`{"kind": "findings", "items": [{"message": "m", "line": 0}]}`:             `line: must be an integer >= 1`,
-		`[{"kind": "metric", "value": 1}, 3]`:                                      `result[1]: must be a dict`,
-		`{"kind": "metric", "value": float("nan")}`:                                `not a finite number`,
-		`{"kind": "metric", "value": files}`:                                       `cannot be part of an observation`,
+		`{"kind": "items", "items": [{"label": "m", "path": ".env"}]}`:        `not a file in this workspace`,
+		`{"kind": "items", "items": [{"label": "m", "path": ".git/config"}]}`: `not a file in this workspace`,
+		`{"kind": "items", "items": [{"label": "m", "path": "C:/x.go"}]}`:     `not a file in this workspace`,
+		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:           `rows[0]: must be a list of 2 values`,
+		`{"kind": "items", "items": [{"label": "m", "severity": "fatal"}]}`:   `severity`,
+		`{"kind": "items", "items": [{"label": "m", "line": 0}]}`:             `line: must be an integer >= 1`,
+		`[{"kind": "metric", "value": 1}, 3]`:                                 `result[1]: must be a dict`,
+		`[{"kind": "metric", "value": 1}, skip("x")]`:                         `return skip(...) on its own`,
+		`{"kind": "metric", "value": float("nan")}`:                           `not a finite number`,
+		`{"kind": "metric", "value": files}`:                                  `cannot be part of an observation`,
 	}
 	for ret, want := range invalid {
 		res := runCode(t, dir, "def observe():\n    return "+ret+"\n")
@@ -197,23 +202,30 @@ func TestStandardValidation(t *testing.T) {
 def observe():
     return [
         {"kind": "metric", "label": "n", "value": 2.5, "unit": "x"},
-        {"kind": "bars", "items": [{"label": "f", "value": i, "path": "src\\a.go", "line": 1} for i in range(2500)]},
-        {"kind": "findings", "items": [{"message": "m"}]},
+        {"kind": "items", "unit": "lines", "items": [{"label": "f", "value": i, "path": "src\\a.go", "line": 1} for i in range(2500)]},
+        {"kind": "items", "items": [{"label": "m"}, {"label": "w", "path": "a.go", "severity": "warning"}]},
     ]
 `)
 	if res.Status != "ok" {
 		t.Fatal(res.Error)
 	}
-	bars := res.Observations[1]
-	items := bars["items"].([]any)
-	if len(items) != maxEntries || bars["truncated"] != true {
-		t.Errorf("bars should be truncated to %d, got %d truncated=%v", maxEntries, len(items), bars["truncated"])
+	list := res.Observations[1]
+	items := list["items"].([]any)
+	if len(items) != maxEntries || list["truncated"] != true {
+		t.Errorf("items should be truncated to %d, got %d truncated=%v", maxEntries, len(items), list["truncated"])
 	}
 	if p := items[0].(map[string]any)["path"]; p != "src/a.go" {
 		t.Errorf("path should be normalized to slashes, got %v", p)
 	}
-	if sev := res.Observations[2]["items"].([]any)[0].(map[string]any)["severity"]; sev != "info" {
-		t.Errorf("severity should default to info, got %v", sev)
+	// Without a severity an item is plain data, not a finding.
+	if sev, ok := res.Observations[2]["items"].([]any)[0].(map[string]any)["severity"]; ok {
+		t.Errorf("severity must not be invented, got %v", sev)
+	}
+
+	// skip() is its own status with the observer's reason, not a result of zero.
+	res = runCode(t, dir, "def observe():\n    return skip(\"no package.json\")\n")
+	if res.Status != "skipped" || res.Reason != "no package.json" {
+		t.Errorf("skip: got status=%s reason=%q error=%q", res.Status, res.Reason, res.Error)
 	}
 }
 

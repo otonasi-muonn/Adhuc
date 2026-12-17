@@ -41,6 +41,7 @@ type Workspace struct {
 	Scope   Scope
 	root    *os.Root
 	files   []string // slash-separated, relative to Dir, sorted
+	sizes   map[string]int64
 	allowed map[string]bool
 	// What the one observer using this workspace actually looked at.
 	listed   map[string]bool // returned by files()
@@ -71,7 +72,7 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 		root.Close()
 		return nil, err
 	}
-	ws := &Workspace{Dir: abs, Scope: scope, root: root, allowed: map[string]bool{}}
+	ws := &Workspace{Dir: abs, Scope: scope, root: root, allowed: map[string]bool{}, sizes: map[string]int64{}}
 	for _, p := range candidates {
 		p = path.Clean(p)
 		if ws.allowed[p] {
@@ -83,6 +84,7 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 			continue
 		}
 		ws.add(p)
+		ws.sizes[p] = info.Size()
 	}
 	sort.Strings(ws.files)
 	return ws, nil
@@ -273,4 +275,18 @@ func isBinary(data []byte) bool {
 		head = head[:8000]
 	}
 	return bytes.IndexByte(head, 0) >= 0
+}
+
+// File is one visible file as the viewer sees it: the base of the code map.
+type File struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+func (w *Workspace) FileList() []File {
+	out := make([]File, len(w.files))
+	for i, p := range w.files {
+		out[i] = File{Path: p, Size: w.sizes[p]}
+	}
+	return out
 }

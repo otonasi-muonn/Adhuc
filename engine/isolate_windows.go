@@ -44,3 +44,12 @@ func capMemory(p *os.Process, limit uint64) (*memoryCap, error) {
 }
 
 func (c *memoryCap) close() { windows.CloseHandle(c.job) }
+
+// peak is the most memory the process committed, as the OS saw it.
+func (c *memoryCap) peak() uint64 {
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if err := windows.QueryInformationJobObject(c.job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		return 0
+	}
+	return uint64(info.PeakProcessMemoryUsed)
+}

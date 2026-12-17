@@ -11,3 +11,5 @@ type memoryCap struct{}
 func capMemory(*os.Process, uint64) (*memoryCap, error) { return &memoryCap{}, nil }
 
 func (*memoryCap) close() {}
+
+func (*memoryCap) peak() uint64 { return 0 }

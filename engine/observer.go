@@ -85,7 +85,8 @@ type Result struct {
 	Path         string        `json:"path,omitempty"`
 	Title        string        `json:"title"`
 	Description  string        `json:"description,omitempty"`
-	Status       string        `json:"status"` // "ok" or "error"
+	Status       string        `json:"status"` // "ok", "skipped" (see Reason), or "error"
+	Reason       string        `json:"reason,omitempty"`
 	Error        string        `json:"error,omitempty"`
 	Logs         []string      `json:"logs,omitempty"`
 	DurationMs   int64         `json:"durationMs"`
@@ -94,6 +95,8 @@ type Result struct {
 	// maxReadBytes): its result does not cover them.
 	TooLarge []string  `json:"tooLarge,omitempty"`
 	Coverage *Coverage `json:"coverage,omitempty"`
+	// PeakMemoryMB is measured by the OS (Windows only; 0 elsewhere).
+	PeakMemoryMB int `json:"peakMemoryMB,omitempty"`
 }
 
 const maxLogLines = 200
@@ -163,6 +166,11 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 	v, err := starlark.Call(thread, fn, nil, nil)
 	if err != nil {
 		return fail(err)
+	}
+	if s, ok := v.(*skipValue); ok {
+		cov := ws.Coverage()
+		res.Status, res.Reason, res.Coverage = "skipped", s.reason, &cov
+		return res
 	}
 	obs, err := Normalize(v, ws)
 	if err != nil {

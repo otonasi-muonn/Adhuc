@@ -30,12 +30,16 @@ def from_requirements(path):
 
 def observe():
     rows = []
-    for path in files("package.json"):
-        rows += from_package_json(path)
-    for path in files("go.mod"):
-        rows += from_go_mod(path)
-    for path in files("requirements*.txt"):
-        rows += from_requirements(path)
+    manifests = files("package.json", "go.mod", "requirements*.txt")
+    for path in manifests:
+        if path.endswith("package.json"):
+            rows += from_package_json(path)
+        elif path.endswith("go.mod"):
+            rows += from_go_mod(path)
+        else:
+            rows += from_requirements(path)
+    if not manifests:
+        return skip("package.json / go.mod / requirements.txt がありません")
     direct = [r for r in rows if r[2] != "indirect"]
     return [
         {"kind": "metric", "label": "直接依存", "value": len(direct), "unit": "packages"},

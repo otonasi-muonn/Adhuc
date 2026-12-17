@@ -1,4 +1,4 @@
-title = "コード行数"
+title = "コード量"
 description = "ソースコードの行数。どのファイル・言語にコードが集中しているか。"
 
 LANGUAGES = {
@@ -28,14 +28,16 @@ def observe():
             continue
         n = len(read(path).splitlines())
         total += n
-        by_file.append({"label": path, "value": n, "path": path})
+        by_file.append({"label": path.rsplit("/", 1)[-1], "value": n, "path": path})
         by_language[lang] = by_language.get(lang, 0) + n
+    if not by_file:
+        return skip("ソースコードのファイルがありません")
 
     by_file = sorted(by_file, key = lambda x: -x["value"])
     langs = sorted(by_language.items(), key = lambda x: -x[1])
     return [
         {"kind": "metric", "label": "合計", "value": total, "unit": "行"},
         {"kind": "metric", "label": "ファイル数", "value": len(by_file), "unit": "files"},
-        {"kind": "bars", "label": "行数の多いファイル", "unit": "行", "items": by_file[:30]},
-        {"kind": "bars", "label": "言語別", "unit": "行", "items": [{"label": l, "value": n} for l, n in langs]},
+        {"kind": "items", "label": "ファイルごとの行数", "unit": "行", "items": by_file},
+        {"kind": "items", "label": "言語ごとの行数", "unit": "行", "items": [{"label": l, "value": n} for l, n in langs]},
     ]

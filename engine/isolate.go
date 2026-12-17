@@ -38,9 +38,11 @@ const exitMemory = 87
 // maxChildOutput bounds what the parent accepts from one observer process.
 const maxChildOutput = 64 << 20
 
-// maxParallel bounds concurrent observer processes, and so total memory:
-// maxParallel × Limits.MemoryMB at worst.
-const maxParallel = 4
+// parallel bounds concurrent observer processes: at most 4, and at most half
+// the CPUs so the editor keeps the rest. Worst-case memory for a run is
+// parallel × (Limits.MemoryMB + 64 MB) on Windows; measured observers use
+// 12-40 MB each.
+func parallel() int { return max(1, min(4, runtime.NumCPU()/2)) }
 
 var killGrace = time.Second
 
@@ -49,7 +51,7 @@ type Limits struct {
 	MemoryMB int
 }
 
-var DefaultLimits = Limits{Timeout: 10 * time.Second, MemoryMB: 512}
+var DefaultLimits = Limits{Timeout: 10 * time.Second, MemoryMB: 256}
 
 type job struct {
 	Root     string   `json:"root"`
@@ -63,7 +65,7 @@ type job struct {
 // input order. It never fails as a whole: each failure is that observer's.
 func RunAll(ws *Workspace, obs []Observer, limits Limits) []Result {
 	results := make([]Result, len(obs))
-	sem := make(chan struct{}, min(runtime.NumCPU(), maxParallel))
+	sem := make(chan struct{}, parallel())
 	var wg sync.WaitGroup
 	for i, ob := range obs {
 		wg.Add(1)
@@ -136,6 +138,7 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 		return fail("the observer process returned something unreadable: %v", err)
 	}
 	res.DurationMs = time.Since(start).Milliseconds()
+	res.PeakMemoryMB = int(mem.peak() >> 20)
 	return res
 }
 

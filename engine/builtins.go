@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -45,6 +46,7 @@ func predeclared(ws *Workspace) starlark.StringDict {
 			}
 			return starlark.String(text), nil
 		}),
+		"skip": skipBuiltin,
 		"json": json.Module,
 		"re":   reModule,
 	}
@@ -135,3 +137,25 @@ func reSub(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs 
 	}
 	return starlark.String(re.ReplaceAllString(text, repl)), nil
 }
+
+// skipValue is what skip(reason) returns: the observer saying that it does not
+// apply to this project (no package.json, no Go files, ...). It is its own
+// status, so it is never mistaken for a result of zero.
+type skipValue struct{ reason string }
+
+func (s *skipValue) String() string        { return fmt.Sprintf("skip(%q)", s.reason) }
+func (s *skipValue) Type() string          { return "skip" }
+func (s *skipValue) Freeze()               {}
+func (s *skipValue) Truth() starlark.Bool  { return starlark.True }
+func (s *skipValue) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable: skip") }
+
+var skipBuiltin = starlark.NewBuiltin("skip", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var reason string
+	if err := starlark.UnpackPositionalArgs(b.Name(), args, kwargs, 1, &reason); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(reason) == "" {
+		return nil, fmt.Errorf("skip: give the reason, e.g. skip(\"no package.json in this project\")")
+	}
+	return &skipValue{reason: reason}, nil
+})

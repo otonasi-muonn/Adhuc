@@ -1,15 +1,22 @@
 package main
 
-// The observation standard (v0).
+// The observation standard (v1).
 //
-// An observer returns one observation or a list of them. An observation is a
-// JSON object whose "kind" selects a generic representation; the renderer
-// knows these kinds, never individual observers:
+// An observer returns one observation or a list of them, or skip(reason).
+// "kind" is the shape of the data, not a chart: the viewer decides how to
+// show each shape, and knows shapes, never individual observers.
 //
-//	metric   {"kind","label"?,"value": number|string,"unit"?}
-//	bars     {"kind","label"?,"unit"?,"items": [{"label","value": number,"path"?,"line"?}]}
-//	table    {"kind","label"?,"columns": [string],"rows": [[scalar]]}
-//	findings {"kind","label"?,"items": [{"message","path"?,"line"?,"severity"?}]}
+//	metric {"kind","label"?,"value": number|string,"unit"?}
+//	items  {"kind","label"?,"unit"?,"items": [{"label","value"?: number,"path"?,"line"?,"severity"?}]}
+//	table  {"kind","label"?,"columns": [string],"rows": [[scalar]]}
+//
+// What is shared between observers is only where things are (path, line):
+// a path is a file observers can see, so any located item can be shown on
+// the code map and in the editor. What a value means stays the observer's:
+// all values in one items list share its label and unit, items are never
+// summed or merged by the viewer, and several items may point at one file.
+// severity is the observer asking for attention (info < warning < error);
+// without it an item is plain data. It is never a verdict on the code.
 //
 // Validation is strict (unknown fields are errors) because most observers are
 // written by people or AIs who have never read this file.
@@ -24,7 +31,7 @@ import (
 	"go.starlark.net/starlark"
 )
 
-const StandardVersion = 0
+const StandardVersion = 1
 
 // maxEntries caps items/rows per observation; the rest is dropped and
 // "truncated" is set so the UI can say so.
@@ -66,6 +73,8 @@ func toJSON(v starlark.Value, at string) (any, error) {
 		return seqToJSON(v, v.Len(), at)
 	case starlark.Tuple:
 		return seqToJSON(v, v.Len(), at)
+	case *skipValue:
+		return nil, fmt.Errorf("%s: return skip(...) on its own, not inside a list or dict", at)
 	case *starlark.Dict:
 		out := make(map[string]any, v.Len())
 		for _, item := range v.Items() {
@@ -99,7 +108,7 @@ func seqToJSON(seq starlark.Indexable, n int, at string) ([]any, error) {
 // Normalize validates what observe() returned and turns it into observations.
 func Normalize(v starlark.Value, ws *Workspace) ([]Observation, error) {
 	if v == starlark.None {
-		return nil, fmt.Errorf("observe() returned None: return an observation dict such as {\"kind\": \"metric\", \"value\": 1}, or a list of them")
+		return nil, fmt.Errorf("observe() returned None: return an observation dict such as {\"kind\": \"metric\", \"value\": 1}, a list of them, or skip(\"reason\") when the observer does not apply to this project")
 	}
 	raw, err := toJSON(v, "result")
 	if err != nil {
@@ -136,16 +145,18 @@ func Normalize(v starlark.Value, ws *Workspace) ([]Observation, error) {
 }
 
 var kindFields = map[string][]string{
-	"metric":   {"kind", "label", "value", "unit"},
-	"bars":     {"kind", "label", "unit", "items"},
-	"table":    {"kind", "label", "columns", "rows"},
-	"findings": {"kind", "label", "items"},
+	"metric": {"kind", "label", "value", "unit"},
+	"items":  {"kind", "label", "unit", "items"},
+	"table":  {"kind", "label", "columns", "rows"},
 }
 
 var severities = map[string]bool{"info": true, "warning": true, "error": true}
 
 func validateObservation(m map[string]any, at string, ws *Workspace) (Observation, error) {
 	kind, _ := m["kind"].(string)
+	if kind == "bars" || kind == "findings" {
+		return nil, fmt.Errorf("%s.kind: %q was replaced by \"items\" in standard v1 (findings' \"message\" is now \"label\")", at, kind)
+	}
 	fields, ok := kindFields[kind]
 	if !ok {
 		return nil, fmt.Errorf("%s.kind: must be one of %s, got %v", at, kindList(), m["kind"])
@@ -170,7 +181,7 @@ func validateObservation(m map[string]any, at string, ws *Workspace) (Observatio
 			return nil, err
 		}
 
-	case "bars":
+	case "items":
 		if err := optString(m, o, "unit", at); err != nil {
 			return nil, err
 		}
@@ -178,24 +189,42 @@ func validateObservation(m map[string]any, at string, ws *Workspace) (Observatio
 		if err != nil {
 			return nil, err
 		}
+		valued := -1 // -1 unknown, 0 no item has a value, 1 every item has one
 		for i, raw := range items {
 			iat := fmt.Sprintf("%s.items[%d]", at, i)
 			it, ok := raw.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("%s: must be a dict like {\"label\": \"a.go\", \"value\": 3}", iat)
+				return nil, fmt.Errorf("%s: must be a dict like {\"label\": \"parse()\", \"value\": 120, \"path\": \"src/a.go\", \"line\": 3}", iat)
 			}
-			if err := onlyFields(it, iat, "label", "value", "path", "line"); err != nil {
+			if err := onlyFields(it, iat, "label", "value", "path", "line", "severity"); err != nil {
 				return nil, err
 			}
 			out := map[string]any{}
 			if err := reqString(it, out, "label", iat); err != nil {
 				return nil, err
 			}
-			switch it["value"].(type) {
-			case int64, float64:
-				out["value"] = it["value"]
-			default:
-				return nil, fmt.Errorf("%s.value: must be a number", iat)
+			has := 0
+			if v, ok := it["value"]; ok && v != nil {
+				switch v.(type) {
+				case int64, float64:
+					out["value"] = v
+					has = 1
+				default:
+					return nil, fmt.Errorf("%s.value: must be a number", iat)
+				}
+			}
+			// Values in one list share one meaning and one unit, so a list is
+			// either all measured or not measured at all.
+			if valued == -1 {
+				valued = has
+			} else if valued != has {
+				return nil, fmt.Errorf("%s.value: either every item has a value or none does (values in one list share the meaning given by its label and unit)", iat)
+			}
+			if s, ok := it["severity"]; ok && s != nil {
+				if str, _ := s.(string); !severities[str] {
+					return nil, fmt.Errorf("%s.severity: must be \"info\", \"warning\", or \"error\" (or left out for plain data)", iat)
+				}
+				out["severity"] = s
 			}
 			if err := location(it, out, iat, ws); err != nil {
 				return nil, err
@@ -203,7 +232,6 @@ func validateObservation(m map[string]any, at string, ws *Workspace) (Observatio
 			items[i] = out
 		}
 		o["items"] = items
-
 	case "table":
 		rawCols, ok := m["columns"].([]any)
 		if !ok || len(rawCols) == 0 {
@@ -235,36 +263,6 @@ func validateObservation(m map[string]any, at string, ws *Workspace) (Observatio
 		}
 		o["rows"] = rows
 
-	case "findings":
-		items, err := entries(m, o, "items", at)
-		if err != nil {
-			return nil, err
-		}
-		for i, raw := range items {
-			iat := fmt.Sprintf("%s.items[%d]", at, i)
-			it, ok := raw.(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("%s: must be a dict like {\"message\": \"...\", \"path\": \"a.go\", \"line\": 3}", iat)
-			}
-			if err := onlyFields(it, iat, "message", "path", "line", "severity"); err != nil {
-				return nil, err
-			}
-			out := map[string]any{"severity": "info"}
-			if err := reqString(it, out, "message", iat); err != nil {
-				return nil, err
-			}
-			if s, ok := it["severity"]; ok {
-				if str, _ := s.(string); !severities[str] {
-					return nil, fmt.Errorf("%s.severity: must be \"info\", \"warning\", or \"error\"", iat)
-				}
-				out["severity"] = s
-			}
-			if err := location(it, out, iat, ws); err != nil {
-				return nil, err
-			}
-			items[i] = out
-		}
-		o["items"] = items
 	}
 	return o, nil
 }
