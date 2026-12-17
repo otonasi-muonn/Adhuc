@@ -3,3 +3,4 @@ extension/out/
 extension/bin/
 extension/node_modules/
 *.vsix
+extension/.vscode-test/
