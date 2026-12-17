@@ -20,6 +20,7 @@ permissions:
 jobs:
   engine:
     name: Engine (${{ matrix.os }})
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +41,7 @@ jobs:
 
   extension:
     name: VS Code (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +73,7 @@ jobs:
   package:
     name: Package
     needs: [engine, extension]
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

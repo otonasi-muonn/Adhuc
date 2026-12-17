@@ -643,14 +643,21 @@ interface AgentTarget {
 
 const MARKER = ".adhuc-skill.json";
 
+// Where AI agents keep their skills: the user's home. ADHUC_AGENTS_HOME
+// exists for the integration test, so that it never writes to a real home
+// (overriding HOME for all of VS Code breaks VS Code itself on macOS).
+function agentsHome(): string {
+  return process.env.ADHUC_AGENTS_HOME || os.homedir();
+}
+
 function cliPath(): string {
   return path.join(adhucHome(), "bin", EXE);
 }
 
 function agentTargets(bundledSkill?: number): AgentTarget[] {
   const targets = [
-    { label: "Claude Code", home: path.join(os.homedir(), ".claude"), dir: path.join(os.homedir(), ".claude", "skills", "adhuc") },
-    { label: "Codex など（~/.agents/skills を読むエージェント）", home: path.join(os.homedir(), ".agents"), dir: path.join(os.homedir(), ".agents", "skills", "adhuc") },
+    { label: "Claude Code", home: path.join(agentsHome(), ".claude"), dir: path.join(agentsHome(), ".claude", "skills", "adhuc") },
+    { label: "Codex など（~/.agents/skills を読むエージェント）", home: path.join(agentsHome(), ".agents"), dir: path.join(agentsHome(), ".agents", "skills", "adhuc") },
   ];
   return targets.map((t) => {
     const skill = path.join(t.dir, "SKILL.md");

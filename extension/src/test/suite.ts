@@ -39,15 +39,21 @@ type Snapshot = {
   };
 };
 
+// What the extension was doing, for the message when a wait times out.
+let describe = () => "";
+const started = Date.now();
+const log = (msg: string) => console.log(`[adhuc test +${((Date.now() - started) / 1000).toFixed(1)}s] ${msg}`);
+
 async function until<T>(what: string, check: () => T | undefined | false, timeoutMs = 30000): Promise<T> {
   const start = Date.now();
+  log(`waiting for ${what}`);
   for (;;) {
     const value = check();
     if (value) {
       return value;
     }
     if (Date.now() - start > timeoutMs) {
-      throw new Error(`timed out waiting for ${what}`);
+      throw new Error(`timed out waiting for ${what}; extension state: ${describe()}`);
     }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -56,7 +62,18 @@ async function until<T>(what: string, check: () => T | undefined | false, timeou
 export async function run() {
   const project = process.env.ADHUC_TEST_PROJECT!;
   const ext = vscode.extensions.getExtension("otonasi-muonn.adhuc")!;
+  log("activating");
   const api: { snapshot(): Snapshot } = await ext.activate();
+  describe = () => {
+    const s = api.snapshot();
+    return JSON.stringify({
+      running: s.running,
+      generation: s.generation,
+      error: s.error,
+      observers: s.report?.observers.map((o) => `${o.id}:${o.source}:${o.status}`),
+      pending: s.report?.pending?.map((p) => p.id),
+    });
+  };
   const observer = (id: string) => {
     const s = api.snapshot();
     assert.ok(!s.error, s.error);
@@ -168,8 +185,8 @@ def observe():
   //    confirms, from the same engine build, and a skill Adhuc did not write is
   //    moved aside, never overwritten in place. (The home directory is a
   //    temporary one; the dialogs are answered by the test.)
-  const home = os.homedir();
-  assert.ok(home.includes("adhuc-it-"), `the test must not touch the real home directory (${home})`);
+  const home = process.env.ADHUC_AGENTS_HOME!;
+  assert.ok(home && home.includes("adhuc-it-"), `the test must not touch the real home directory (${home})`);
   const foreign = path.join(home, ".agents", "skills", "adhuc");
   fs.mkdirSync(foreign, { recursive: true });
   fs.writeFileSync(path.join(foreign, "SKILL.md"), "someone else's skill\n");

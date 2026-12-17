@@ -25,6 +25,7 @@ jobs:
   verify:
     name: Check the tag
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -65,6 +66,7 @@ jobs:
     name: GitHub Releases
     needs: [verify, ci]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -103,6 +105,7 @@ jobs:
     needs: [verify, ci]
     if: vars.MARKETPLACE_PUBLISH == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # The Marketplace's Trusted Publishing policy names this workflow and this
     # environment, so no other workflow or job can publish.
     environment: marketplace
