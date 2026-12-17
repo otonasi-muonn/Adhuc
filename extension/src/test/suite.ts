@@ -94,6 +94,19 @@ export async function run() {
   assert.match(broken.error ?? "", /kind: must be one of/);
   assert.strictEqual(observer("todo")?.status, "ok");
 
+  // 5b. An observer that goes over a limit is not re-run on every change (it
+  //     would take a CPU or memory each time) until its own file changes.
+  const hogFile = path.join(dir, "hog.star");
+  fs.writeFileSync(hogFile, "def observe():\n    xs = []\n    for i in range(100000000):\n        xs.append('x' * 1000)\n");
+  const hog = await until("observer over the memory limit", () => observer("hog"));
+  assert.match(hog.error ?? "", /used more than \d+ MB/);
+  const before = api.snapshot().generation;
+  fs.appendFileSync(app.fsPath, "// another change\n");
+  await until("re-observation after the limit", () => api.snapshot().generation > before && !api.snapshot().running);
+  assert.strictEqual((observer("hog") as any)?.held, true, "the runaway observer is held, not re-run");
+  fs.writeFileSync(hogFile, "def observe():\n    return {\"kind\": \"metric\", \"value\": 1}\n");
+  await until("held observer resumes after its file changes", () => observer("hog")?.status === "ok");
+
   // 6. The panel opens.
   await vscode.commands.executeCommand("adhuc.open");
 
