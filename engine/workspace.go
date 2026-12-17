@@ -69,7 +69,9 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 func (w *Workspace) Close() error { return w.root.Close() }
 
 func gitFiles(dir string) ([]string, error) {
-	cmd := exec.Command("git", "-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	// core.fsmonitor in a repository's own .git/config names a command git
+	// would run on our behalf; observing a project must not execute it.
+	cmd := exec.Command("git", "-c", "core.fsmonitor=false", "-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
