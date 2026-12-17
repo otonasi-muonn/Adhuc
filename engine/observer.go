@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"go.starlark.net/starlark"
@@ -92,6 +90,9 @@ type Result struct {
 	Logs         []string      `json:"logs,omitempty"`
 	DurationMs   int64         `json:"durationMs"`
 	Observations []Observation `json:"observations"`
+	// TooLarge lists files the observer tried to read but could not (over
+	// maxReadBytes): its result does not cover them.
+	TooLarge []string `json:"tooLarge,omitempty"`
 }
 
 const maxLogLines = 200
@@ -162,27 +163,10 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 	if err != nil {
 		return fail(err)
 	}
-	obs, err := Normalize(v)
+	obs, err := Normalize(v, ws)
 	if err != nil {
 		return fail(err)
 	}
-	res.Status, res.Observations = "ok", obs
+	res.Status, res.Observations, res.TooLarge = "ok", obs, ws.tooLarge
 	return res
-}
-
-// RunAll runs observers in parallel and returns results in the input order.
-func RunAll(ws *Workspace, obs []Observer, timeout time.Duration) []Result {
-	results := make([]Result, len(obs))
-	sem := make(chan struct{}, runtime.NumCPU())
-	var wg sync.WaitGroup
-	for i, ob := range obs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			results[i] = Run(ws, ob, timeout)
-		}()
-	}
-	wg.Wait()
-	return results
 }

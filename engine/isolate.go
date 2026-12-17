@@ -1,0 +1,185 @@
+package main
+
+// Every observer runs in its own short-lived process (this same binary, with
+// the hidden command childCommand). Inside, the Starlark sandbox decides what
+// the observer can reach; the process boundary is what makes the limits hard:
+//
+//   - time: the interpreter is asked to stop at the timeout, which works
+//     between Starlark steps; a builtin that keeps running (a huge re.sub) is
+//     killed with the process killGrace later.
+//   - memory: the child watches its own heap and exits when it passes the
+//     limit, so a runaway observer cannot take the editor's memory or the
+//     other observers down with it.
+//   - crashes: anything that escapes the interpreter ends one process, not
+//     the run.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
+	"strings"
+	"sync"
+	"time"
+)
+
+const childCommand = "__observe"
+
+// exitMemory is the exit code of a child that went over its memory limit.
+const exitMemory = 87
+
+// maxChildOutput bounds what the parent accepts from one observer process.
+const maxChildOutput = 64 << 20
+
+// maxParallel bounds concurrent observer processes, and so total memory:
+// maxParallel × Limits.MemoryMB at worst.
+const maxParallel = 4
+
+var killGrace = time.Second
+
+type Limits struct {
+	Timeout  time.Duration
+	MemoryMB int
+}
+
+var DefaultLimits = Limits{Timeout: 10 * time.Second, MemoryMB: 512}
+
+type job struct {
+	Root     string   `json:"root"`
+	Scope    Scope    `json:"scope"`
+	Files    []string `json:"files"`
+	Observer Observer `json:"observer"`
+	Limits   Limits   `json:"limits"`
+}
+
+// RunAll runs observers in separate processes and returns results in the
+// input order. It never fails as a whole: each failure is that observer's.
+func RunAll(ws *Workspace, obs []Observer, limits Limits) []Result {
+	results := make([]Result, len(obs))
+	sem := make(chan struct{}, min(runtime.NumCPU(), maxParallel))
+	var wg sync.WaitGroup
+	for i, ob := range obs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			results[i] = runIsolated(ws, ob, limits)
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
+	start := time.Now()
+	fail := func(format string, args ...any) Result {
+		return Result{ID: ob.ID, Source: ob.Source, Path: ob.Path, Title: ob.ID, Status: "error",
+			Error: fmt.Sprintf(format, args...), Observations: []Observation{}, DurationMs: time.Since(start).Milliseconds()}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return fail("cannot start the observer process: %v", err)
+	}
+	input, err := json.Marshal(job{Root: ws.Dir, Scope: ws.Scope, Files: ws.files, Observer: ob, Limits: limits})
+	if err != nil {
+		return fail("cannot start the observer process: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limits.Timeout+killGrace)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, childCommand)
+	cmd.Stdin = bytes.NewReader(input)
+	stdout := &cappedBuffer{max: maxChildOutput}
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	err = cmd.Run()
+
+	var exitErr *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		return fail("timed out after %s; the observer was stopped (it was inside a builtin that kept running)", limits.Timeout)
+	case errors.As(err, &exitErr) && exitErr.ExitCode() == exitMemory:
+		return fail("used more than %d MB of memory; the observer was stopped", limits.MemoryMB)
+	case stdout.overflow:
+		return fail("produced more than %d MB of output", maxChildOutput>>20)
+	case err != nil:
+		return fail("the observer process failed: %v %s", err, lastLines(stderr.String(), 5))
+	}
+	var res Result
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		return fail("the observer process returned something unreadable: %v", err)
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
+	return res
+}
+
+// child is the observer process: read one job, run it, print one Result.
+func child(stdin io.Reader, stdout io.Writer) int {
+	var j job
+	if err := json.NewDecoder(stdin).Decode(&j); err != nil {
+		fmt.Fprintln(os.Stderr, "bad job:", err)
+		return 1
+	}
+	limitMemory(uint64(j.Limits.MemoryMB) << 20)
+	ws, err := openWorkspaceFiles(j.Root, j.Scope, j.Files)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer ws.Close()
+	res := Run(ws, j.Observer, j.Limits.Timeout)
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(res); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// limitMemory makes the GC work hard below the limit and exits the process
+// once live heap passes it. Starlark itself refuses single allocations above
+// 1 GiB, so the overshoot before the check sees it is bounded.
+func limitMemory(limit uint64) {
+	if limit == 0 {
+		return
+	}
+	debug.SetMemoryLimit(int64(limit / 4 * 3))
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	go func() {
+		for range time.Tick(5 * time.Millisecond) {
+			metrics.Read(sample)
+			if sample[0].Value.Uint64() > limit {
+				os.Exit(exitMemory)
+			}
+		}
+	}()
+}
+
+type cappedBuffer struct {
+	bytes.Buffer
+	max      int
+	overflow bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.Len()+len(p) > b.max {
+		b.overflow = true
+		return 0, errors.New("output limit")
+	}
+	return b.Buffer.Write(p)
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}

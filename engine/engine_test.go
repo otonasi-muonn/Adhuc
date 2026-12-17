@@ -30,6 +30,15 @@ func project(t *testing.T, files map[string]string) string {
 	return dir
 }
 
+// Observers run in child processes of this binary; in tests that is the test
+// binary, so it has to answer the child command too.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == childCommand {
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
 func runCode(t *testing.T, dir, code string) Result {
 	t.Helper()
 	ws, err := OpenWorkspace(dir)
@@ -81,25 +90,58 @@ def observe():
 	}
 }
 
+// What is visible never silently grows: a repository git cannot list is not
+// observed at all, and outside git hidden files stay hidden.
+func TestScopeDoesNotWiden(t *testing.T) {
+	broken := t.TempDir()
+	os.WriteFile(filepath.Join(broken, ".git"), []byte("gitdir: does-not-exist\n"), 0o644)
+	os.WriteFile(filepath.Join(broken, ".env"), []byte("TOKEN=xyz\n"), 0o644)
+	if ws, err := OpenWorkspace(broken); err == nil {
+		ws.Close()
+		t.Fatalf("a repository git cannot list must not fall back to a directory walk; got files %v", ws.files)
+	}
+
+	plain := t.TempDir()
+	for _, f := range []string{"a.go", ".env", ".ssh/id_rsa", "node_modules/x/i.js", "src/b.go"} {
+		p := filepath.Join(plain, filepath.FromSlash(f))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("x\n"), 0o644)
+	}
+	ws, err := OpenWorkspace(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	if ws.Scope.Mode != "walk" || strings.Join(ws.files, ",") != "a.go,src/b.go" {
+		t.Errorf("outside git only non-hidden files should be visible, got mode=%s files=%v", ws.Scope.Mode, ws.files)
+	}
+}
+
 func TestFailuresAreIsolatedAndReported(t *testing.T) {
 	dir := project(t, map[string]string{"a.go": "x\n"})
 	ws, _ := OpenWorkspace(dir)
 	defer ws.Close()
 	obs := []Observer{
 		{ID: "loop", Code: []byte("def observe():\n    while True:\n        pass\n")},
+		// A builtin the interpreter cannot interrupt; only killing the process stops it.
+		{ID: "stuck", Code: []byte("def observe():\n    s = 'a' * 20000000\n    for i in range(1000):\n        s = re.sub('a', 'a', s)\n")},
+		{ID: "hog", Code: []byte("def observe():\n    xs = []\n    for i in range(100000000):\n        xs.append('x' * 1000)\n")},
 		{ID: "crash", Code: []byte("def observe():\n    return 1 // 0\n")},
 		{ID: "syntax", Code: []byte("def observe(:\n")},
 		{ID: "missing", Code: []byte("x = 1\n")},
 		{ID: "none", Code: []byte("def observe():\n    pass\n")},
 		{ID: "good", Code: []byte("def observe():\n    print('hi')\n    return {\"kind\": \"metric\", \"value\": len(files())}\n")},
 	}
+	killGrace = 500 * time.Millisecond
 	start := time.Now()
-	results := RunAll(ws, obs, 300*time.Millisecond)
+	results := RunAll(ws, obs, Limits{Timeout: 300 * time.Millisecond, MemoryMB: 64})
 	if time.Since(start) > 5*time.Second {
-		t.Fatal("timeout did not stop the infinite loop")
+		t.Fatalf("limits did not stop the runaway observers in time (%s)", time.Since(start))
 	}
 	want := map[string]string{
 		"loop":    "timed out",
+		"stuck":   "timed out",
+		"hog":     "more than 64 MB",
 		"crash":   "division by zero",
 		"syntax":  "syntax.star:1", // parse errors point at the line
 		"missing": "def observe()",
@@ -107,7 +149,7 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 	}
 	for _, r := range results {
 		if r.ID == "good" {
-			if r.Status != "ok" || r.Observations[0]["value"] != int64(1) || len(r.Logs) != 1 {
+			if r.Status != "ok" || r.Observations[0]["value"] != float64(1) || len(r.Logs) != 1 {
 				t.Errorf("good observer was affected: %+v", r)
 			}
 			continue
@@ -119,13 +161,17 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 }
 
 func TestStandardValidation(t *testing.T) {
-	dir := project(t, map[string]string{"a.go": "x\n"})
+	dir := project(t, map[string]string{"a.go": "x\n", "src/a.go": "x\n", ".gitignore": ".env\n", ".env": "T=1\n"})
 	invalid := map[string]string{
 		`{"kind": "pie", "value": 1}`:                                             `kind: must be one of`,
 		`{"kind": "metric", "value": 1, "lable": "x"}`:                            `unknown field "lable"`,
 		`{"kind": "metric", "value": [1]}`:                                        `value: must be a number or a string`,
 		`{"kind": "bars", "items": [{"label": "a", "value": "3"}]}`:               `items[0].value: must be a number`,
 		`{"kind": "bars", "items": [{"label": "a", "value": 1, "path": "../x"}]}`: `items[0].path`,
+		// Output paths have the same scope as read(): no ignored or invisible files.
+		`{"kind": "findings", "items": [{"message": "m", "path": ".env"}]}`:       `not a file in this workspace`,
+		`{"kind": "findings", "items": [{"message": "m", "path": ".git/config"}]}`: `not a file in this workspace`,
+		`{"kind": "findings", "items": [{"message": "m", "path": "C:/x.go"}]}`:     `not a file in this workspace`,
 		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:               `rows[0]: must be a list of 2 values`,
 		`{"kind": "findings", "items": [{"message": "m", "severity": "fatal"}]}`:  `severity`,
 		`{"kind": "findings", "items": [{"message": "m", "line": 0}]}`:            `line: must be an integer >= 1`,

@@ -12,23 +12,37 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-// maxReadBytes is the largest file read() returns. Larger files read as "".
+// maxReadBytes is the largest file read() returns. Larger files read as ""
+// and are reported in the result as not observed.
 const maxReadBytes = 4 << 20
 
-// Workspace is the part of the file system an observer is allowed to see:
-// the files git would track (tracked + untracked-but-not-ignored) under dir.
-// All reads go through os.Root, so paths cannot escape dir even via symlinks.
+// maxWalkFiles caps the directory walk used outside git repositories, so that
+// opening a home directory does not mean reading all of it.
+const maxWalkFiles = 20000
+
+// Scope says how the set of visible files was decided, so that "nothing
+// found" can be told apart from "not looked at".
+type Scope struct {
+	// "git": the files git would track (tracked + untracked, not ignored).
+	// "walk": not a git repository; every file except hidden ones and
+	// dependency directories, up to maxWalkFiles.
+	Mode      string `json:"mode"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// Workspace is the part of the file system an observer is allowed to see.
+// All reads go through os.Root, so paths cannot escape Dir even via symlinks.
 type Workspace struct {
-	Dir     string
-	root    *os.Root
-	files   []string // slash-separated, relative to Dir, sorted
-	allowed map[string]bool
-	cache   sync.Map // path -> string
+	Dir      string
+	Scope    Scope
+	root     *os.Root
+	files    []string // slash-separated, relative to Dir, sorted
+	allowed  map[string]bool
+	tooLarge []string // files read() could not return; one observer per workspace
 }
 
 func OpenWorkspace(dir string) (*Workspace, error) {
@@ -40,15 +54,21 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := gitFiles(abs)
-	if err != nil {
-		candidates, err = walkFiles(root)
-		if err != nil {
-			root.Close()
-			return nil, err
-		}
+	var candidates []string
+	scope := Scope{Mode: "git"}
+	if insideGitRepository(abs) {
+		// Without git there is no way to know which files are ignored (.env,
+		// build output, ...), so a failure here must not widen what is visible.
+		candidates, err = gitFiles(abs)
+	} else {
+		scope.Mode = "walk"
+		candidates, scope.Truncated, err = walkFiles(root)
 	}
-	ws := &Workspace{Dir: abs, root: root, allowed: map[string]bool{}}
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	ws := &Workspace{Dir: abs, Scope: scope, root: root, allowed: map[string]bool{}}
 	for _, p := range candidates {
 		p = path.Clean(p)
 		if ws.allowed[p] {
@@ -59,14 +79,47 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		ws.allowed[p] = true
-		ws.files = append(ws.files, p)
+		ws.add(p)
 	}
 	sort.Strings(ws.files)
 	return ws, nil
 }
 
+// openWorkspaceFiles is used by observer processes: the parent has already
+// decided the visible files, the child only re-opens the root.
+func openWorkspaceFiles(dir string, scope Scope, files []string) (*Workspace, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	ws := &Workspace{Dir: dir, Scope: scope, root: root, allowed: make(map[string]bool, len(files))}
+	for _, p := range files {
+		ws.add(p)
+	}
+	return ws, nil
+}
+
+func (w *Workspace) add(p string) {
+	w.allowed[p] = true
+	w.files = append(w.files, p)
+}
+
 func (w *Workspace) Close() error { return w.root.Close() }
+
+// insideGitRepository looks for .git without running git, so that a broken or
+// missing git cannot make a repository look like a plain directory.
+func insideGitRepository(dir string) bool {
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
 
 func gitFiles(dir string) ([]string, error) {
 	// core.fsmonitor in a repository's own .git/config names a command git
@@ -74,7 +127,11 @@ func gitFiles(dir string) ([]string, error) {
 	cmd := exec.Command("git", "-c", "core.fsmonitor=false", "-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			err = errors.New(strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("this folder is in a git repository, but listing its files with git failed, so nothing was observed: %w", err)
 	}
 	var files []string
 	for _, p := range strings.Split(string(out), "\x00") {
@@ -85,25 +142,40 @@ func gitFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-var skippedDirs = map[string]bool{".git": true, "node_modules": true, ".venv": true, "__pycache__": true}
+var skippedDirs = map[string]bool{"node_modules": true, "__pycache__": true}
 
-// walkFiles is the fallback for directories that are not git repositories.
-func walkFiles(root *os.Root) ([]string, error) {
-	var files []string
-	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+var errWalkLimit = errors.New("walk limit")
+
+// walkFiles is used for directories that are not git repositories. Hidden
+// entries are skipped because that is where secrets usually live (.env,
+// .ssh, .aws, .npmrc) and nothing says they are meant to be seen.
+func walkFiles(root *os.Root) (files []string, truncated bool, err error) {
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if d.IsDir() {
-			if p != "." && skippedDirs[d.Name()] {
+		if p == "." {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") || (d.IsDir() && skippedDirs[d.Name()]) {
+			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
+		if d.IsDir() {
+			return nil
+		}
+		if len(files) == maxWalkFiles {
+			return errWalkLimit
+		}
 		files = append(files, p)
 		return nil
 	})
-	return files, err
+	if errors.Is(err, errWalkLimit) {
+		return files, true, nil
+	}
+	return files, false, err
 }
 
 // Files returns workspace files matching any of the patterns (all files if none).
@@ -129,15 +201,16 @@ func (w *Workspace) Files(patterns []string) []string {
 	return out
 }
 
-// Read returns the text of a workspace file. Binary files and files larger
-// than maxReadBytes read as "" so that naive "for every file" loops keep working.
+// IsFile reports whether p is a file observers may see and refer to.
+func (w *Workspace) IsFile(p string) bool { return w.allowed[p] }
+
+// Read returns the text of a workspace file. Binary files read as "" (they
+// have no text). Files larger than maxReadBytes also read as "", so naive
+// "for every file" loops keep working, but they are recorded as not observed.
 func (w *Workspace) Read(p string) (string, error) {
 	p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
 	if !w.allowed[p] {
 		return "", fmt.Errorf("%q is not a file in this workspace (use a path returned by files())", p)
-	}
-	if v, ok := w.cache.Load(p); ok {
-		return v.(string), nil
 	}
 	f, err := w.root.Open(filepath.FromSlash(p))
 	if err != nil {
@@ -148,12 +221,25 @@ func (w *Workspace) Read(p string) (string, error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	text := ""
-	if len(data) <= maxReadBytes && !isBinary(data) {
-		text = string(data)
+	if len(data) > maxReadBytes {
+		if !contains(w.tooLarge, p) {
+			w.tooLarge = append(w.tooLarge, p)
+		}
+		return "", nil
 	}
-	w.cache.Store(p, text)
-	return text, nil
+	if isBinary(data) {
+		return "", nil
+	}
+	return string(data), nil
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func isBinary(data []byte) bool {

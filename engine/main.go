@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 //go:embed GUIDE.md
@@ -21,6 +20,7 @@ type Report struct {
 	Version   int               `json:"version"`
 	Root      string            `json:"root"`
 	FileCount int               `json:"fileCount"`
+	Scope     Scope             `json:"scope"`
 	Dirs      map[string]string `json:"dirs"`
 	Observers []Result          `json:"observers"`
 }
@@ -30,7 +30,8 @@ func main() {
 }
 
 const usage = `usage:
-  adhuc run [--root DIR] [--only ID] [--timeout 10s]   observe a project, print JSON
+  adhuc run [--root DIR] [--only ID] [--timeout 10s] [--memory 512]
+                                    observe a project, print JSON
   adhuc guide                                         print how to write an observer
 
 Observers are loaded from the builtins, then $ADHUC_HOME/observers
@@ -44,6 +45,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	switch args[0] {
+	case childCommand:
+		return child(os.Stdin, stdout)
 	case "guide":
 		fmt.Fprint(stdout, guide)
 		return 0
@@ -52,11 +55,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.SetOutput(stderr)
 		root := fs.String("root", ".", "project directory to observe")
 		only := fs.String("only", "", "run only the observer with this ID")
-		timeout := fs.Duration("timeout", 10*time.Second, "time limit per observer")
+		timeout := fs.Duration("timeout", DefaultLimits.Timeout, "time limit per observer")
+		memory := fs.Int("memory", DefaultLimits.MemoryMB, "memory limit per observer, in MB")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		report, err := observe(*root, *only, *timeout)
+		report, err := observe(*root, *only, Limits{Timeout: *timeout, MemoryMB: *memory})
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)
 			return 1
@@ -73,7 +77,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
-func observe(root, only string, timeout time.Duration) (*Report, error) {
+func observe(root, only string, limits Limits) (*Report, error) {
 	ws, err := OpenWorkspace(root)
 	if err != nil {
 		return nil, err
@@ -106,8 +110,9 @@ func observe(root, only string, timeout time.Duration) (*Report, error) {
 		Version:   StandardVersion,
 		Root:      ws.Dir,
 		FileCount: len(ws.files),
+		Scope:     ws.Scope,
 		Dirs:      dirs,
-		Observers: RunAll(ws, obs, timeout),
+		Observers: RunAll(ws, obs, limits),
 	}, nil
 }
 

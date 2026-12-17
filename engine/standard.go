@@ -30,6 +30,13 @@ const StandardVersion = 0
 // "truncated" is set so the UI can say so.
 const maxEntries = 2000
 
+// maxObservations caps how many observations one observer returns, and
+// maxString the length of any string in them (longer ones are cut).
+const (
+	maxObservations = 50
+	maxString       = 4096
+)
+
 type Observation = map[string]any
 
 // toJSON converts a Starlark value into plain JSON-compatible Go values.
@@ -51,6 +58,9 @@ func toJSON(v starlark.Value, at string) (any, error) {
 		}
 		return f, nil
 	case starlark.String:
+		if len(v) > maxString {
+			return strings.ToValidUTF8(string(v[:maxString]), "") + "…", nil
+		}
 		return string(v), nil
 	case *starlark.List:
 		return seqToJSON(v, v.Len(), at)
@@ -87,7 +97,7 @@ func seqToJSON(seq starlark.Indexable, n int, at string) ([]any, error) {
 }
 
 // Normalize validates what observe() returned and turns it into observations.
-func Normalize(v starlark.Value) ([]Observation, error) {
+func Normalize(v starlark.Value, ws *Workspace) ([]Observation, error) {
 	if v == starlark.None {
 		return nil, fmt.Errorf("observe() returned None: return an observation dict such as {\"kind\": \"metric\", \"value\": 1}, or a list of them")
 	}
@@ -96,7 +106,7 @@ func Normalize(v starlark.Value) ([]Observation, error) {
 		return nil, err
 	}
 	if m, ok := raw.(map[string]any); ok {
-		o, err := validateObservation(m, "result")
+		o, err := validateObservation(m, "result", ws)
 		if err != nil {
 			return nil, err
 		}
@@ -106,6 +116,9 @@ func Normalize(v starlark.Value) ([]Observation, error) {
 	if !ok {
 		return nil, fmt.Errorf("result: observe() must return a dict or a list of dicts, got %T", raw)
 	}
+	if len(list) > maxObservations {
+		return nil, fmt.Errorf("result: %d observations returned, at most %d", len(list), maxObservations)
+	}
 	out := make([]Observation, 0, len(list))
 	for i, item := range list {
 		at := fmt.Sprintf("result[%d]", i)
@@ -113,7 +126,7 @@ func Normalize(v starlark.Value) ([]Observation, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s: must be a dict with a \"kind\"", at)
 		}
-		o, err := validateObservation(m, at)
+		o, err := validateObservation(m, at, ws)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +144,7 @@ var kindFields = map[string][]string{
 
 var severities = map[string]bool{"info": true, "warning": true, "error": true}
 
-func validateObservation(m map[string]any, at string) (Observation, error) {
+func validateObservation(m map[string]any, at string, ws *Workspace) (Observation, error) {
 	kind, _ := m["kind"].(string)
 	fields, ok := kindFields[kind]
 	if !ok {
@@ -184,7 +197,7 @@ func validateObservation(m map[string]any, at string) (Observation, error) {
 			default:
 				return nil, fmt.Errorf("%s.value: must be a number", iat)
 			}
-			if err := location(it, out, iat); err != nil {
+			if err := location(it, out, iat, ws); err != nil {
 				return nil, err
 			}
 			items[i] = out
@@ -246,7 +259,7 @@ func validateObservation(m map[string]any, at string) (Observation, error) {
 				}
 				out["severity"] = s
 			}
-			if err := location(it, out, iat); err != nil {
+			if err := location(it, out, iat, ws); err != nil {
 				return nil, err
 			}
 			items[i] = out
@@ -321,15 +334,17 @@ func entries(m map[string]any, o Observation, key, at string) ([]any, error) {
 }
 
 // location validates optional path/line. Paths are workspace-relative with "/".
-func location(in, out map[string]any, at string) error {
+func location(in, out map[string]any, at string, ws *Workspace) error {
 	if v, ok := in["path"]; ok && v != nil {
 		p, ok := v.(string)
 		if !ok {
 			return fmt.Errorf("%s.path: must be a string", at)
 		}
 		p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
-		if path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, ":") {
-			return fmt.Errorf("%s.path: must be a path inside the workspace like \"src/app.ts\", got %q", at, v)
+		// The UI opens these paths and attaches problems to them, so they are
+		// held to the same scope as read(): files the observer could see.
+		if !ws.IsFile(p) {
+			return fmt.Errorf("%s.path: %q is not a file in this workspace (use a path returned by files())", at, v)
 		}
 		out["path"] = p
 	}
