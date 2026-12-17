@@ -43,7 +43,7 @@ GitHub Actions の標準ランナー（公開リポジトリでは無料）だ�
 
 | ワークフロー | いつ | 何を |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | main への push、Pull Request | エンジンのテストと VS Code 上のテストを Windows・macOS・Linux で実行し、VSIX を作って成果物に残す（14 日） |
+| `.github/workflows/ci.yml` | main への push、Pull Request | エンジンのテストと VS Code 上のテストを Windows・macOS・Linux で実行（VS Code は最新版と、`package.json` が対応を宣言する最も古い版）し、VSIX を作って成果物に残す（14 日） |
 | `.github/workflows/release.yml` | `vX.Y.Z` のタグの push | タグを確かめ、CI をすべて実行し、成功したら GitHub Releases と VS Code Marketplace に公開する |
 
 公開の安全策：
