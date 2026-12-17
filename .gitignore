@@ -4,3 +4,7 @@ extension/bin/
 extension/node_modules/
 *.vsix
 extension/.vscode-test/
+extension/LICENSE
+extension/THIRD_PARTY_NOTICES.txt
+extension/README.md
+extension/CHANGELOG.md

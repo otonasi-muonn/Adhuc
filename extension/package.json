@@ -1,10 +1,25 @@
 {
   "name": "adhuc",
   "displayName": "Adhuc",
-  "description": "Code into Magic, Logic into Art. 使うほど、自分のコードの見方が育っていく。",
-  "version": "0.0.1",
+  "description": "コードを、みせものに。プロジェクトを一枚の地図として見せ、知りたいことを「観測」として後から足せる。— See your codebase as a living map, and add what you want to watch.",
+  "version": "0.1.0",
   "publisher": "otonasi-muonn",
-  "license": "UNLICENSED",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#17171f",
+    "theme": "dark"
+  },
+  "preview": true,
+  "pricing": "Free",
+  "homepage": "https://github.com/otonasi-muonn/Adhuc#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/otonasi-muonn/Adhuc.git"
+  },
+  "bugs": {
+    "url": "https://github.com/otonasi-muonn/Adhuc/issues"
+  },
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
@@ -12,6 +27,17 @@
   "categories": [
     "Visualization",
     "Other"
+  ],
+  "keywords": [
+    "code map",
+    "visualization",
+    "observability",
+    "code metrics",
+    "starlark",
+    "ai agent",
+    "claude code",
+    "codex",
+    "可視化"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -78,7 +104,7 @@
     "build": "npm run build:engine && npm run compile",
     "watch": "tsc -watch -p .",
     "test": "npm run build && node out/test/runTest.js",
-    "package": "node scripts/build-engine.js --all && npm run compile && vsce package --skip-license --allow-missing-repository -o adhuc.vsix"
+    "package": "node scripts/package.js"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

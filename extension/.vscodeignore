@@ -7,3 +7,4 @@ tsconfig.json
 *.vsix
 bin/adhuc
 bin/adhuc.exe
+out/**/*.map

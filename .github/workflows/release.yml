@@ -1,0 +1,135 @@
+# Publishes a release when a version tag (vX.Y.Z) is pushed.
+#
+#   1. The tag must match extension/package.json and point at a commit on main.
+#   2. All of CI runs (tests on Windows, macOS and Linux, then the VSIX).
+#   3. Then, independently of each other:
+#      - GitHub Releases, with the built-in GITHUB_TOKEN;
+#      - the VS Code Marketplace, with Trusted Publishing (OIDC, no stored
+#        token). It runs only once the repository variable
+#        MARKETPLACE_PUBLISH is "true" (see docs/development.md).
+#
+# Versions with an odd minor number (0.1.x) are pre-releases on both.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p "require('./extension/package.json').version")
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag $TAG does not match the version in extension/package.json ($version)."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$(git rev-parse "$TAG^{commit}")" origin/main; then
+            echo "::error::$TAG does not point at a commit on main."
+            exit 1
+          fi
+          minor=$(echo "$version" | cut -d. -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ $((minor % 2)) -eq 1 ]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+
+  ci:
+    name: CI
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ github.ref_name }}
+    permissions:
+      contents: read
+
+  github:
+    name: GitHub Releases
+    needs: [verify, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsix
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is already on GitHub Releases; nothing to do."
+            exit 0
+          fi
+          # Release notes: this version's section of CHANGELOG.md, or GitHub's
+          # generated notes when there is none.
+          awk -v v="$VERSION" '/^## /{p = index($0, "## " v) == 1; next} p' CHANGELOG.md > notes.md
+          notes=(--notes-file notes.md)
+          if ! grep -q '[^[:space:]]' notes.md; then notes=(--generate-notes); fi
+          title="Adhuc $VERSION"
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then title="$title Preview"; flags+=(--prerelease); fi
+          (cd dist && sha256sum *.vsix > SHA256SUMS.txt)
+          gh release create "$TAG" dist/*.vsix dist/SHA256SUMS.txt --verify-tag --title "$title" "${notes[@]}" "${flags[@]}"
+
+  marketplace:
+    name: VS Code Marketplace
+    needs: [verify, ci]
+    if: vars.MARKETPLACE_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    # The Marketplace's Trusted Publishing policy names this workflow and this
+    # environment, so no other workflow or job can publish.
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # vsce at the version locked in package-lock.json; no install scripts
+      # run in the job that can obtain a publishing credential.
+      - run: npm ci --ignore-scripts
+        working-directory: extension
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vsix
+          path: dist
+      - name: Publish
+        working-directory: extension
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--pre-release); fi
+          npx vsce publish --oidc --packagePath "../dist/adhuc-$VERSION.vsix" --skip-duplicate "${flags[@]}"
