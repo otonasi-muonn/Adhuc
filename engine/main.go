@@ -18,7 +18,7 @@ import (
 // skill text changes, so an installed skill can tell it is out of date.
 const (
 	EngineVersion = "0.2.0"
-	SkillVersion  = 1
+	SkillVersion  = 2
 )
 
 //go:embed GUIDE.md
@@ -33,7 +33,7 @@ type Report struct {
 	Root      string            `json:"root"`
 	FileCount int               `json:"fileCount"`
 	Scope     Scope             `json:"scope"`
-	Files     []File            `json:"files"`
+	Files     []File            `json:"files,omitempty"` // with --files: the base of the code map
 	Dirs      map[string]string `json:"dirs"`
 	Observers []Result          `json:"observers"`
 }
@@ -43,7 +43,7 @@ func main() {
 }
 
 const usage = `usage:
-  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--timeout 10s] [--memory 512]
+  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--files] [--timeout 10s] [--memory 256]
                      observe a project and print the observations as JSON
   adhuc guide        print how to write an observer (the observation standard)
   adhuc version      print the engine, standard, and skill versions as JSON
@@ -85,6 +85,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		root := fs.String("root", ".", "project directory to observe")
 		only := fs.String("only", "", "run only these observers (comma-separated IDs)")
 		except := fs.String("except", "", "do not run these observers (comma-separated IDs)")
+		withFiles := fs.Bool("files", false, "include the visible files and their sizes (for the code map)")
 		timeout := fs.Duration("timeout", DefaultLimits.Timeout, "time limit per observer")
 		memory := fs.Int("memory", DefaultLimits.MemoryMB, "memory limit per observer, in MB")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -94,6 +95,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)
 			return 1
+		}
+		if !*withFiles {
+			report.Files = nil
 		}
 		return writeJSON(stdout, stderr, report)
 	}

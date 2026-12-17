@@ -134,6 +134,24 @@ def python_functions(text):
         out.append((m[2], i, end - i + 1))
     return out
 
+def go_functions(text):
+    """(名前, 開始行, 行数) のリスト。gofmt された Go では、トップレベルの関数は
+    行頭の "func " で始まり、行頭の "}" で終わる。文字ごとの解析をしないので速い。"""
+    out = []
+    start = -1
+    name = ""
+    for i, line in enumerate(text.splitlines()):
+        if start < 0:
+            if line.startswith("func ") and line.rstrip().endswith("{"):
+                m = re.search(r"^func\s*(?:\([^)]*\)\s*)?(\w+)", line)
+                name = m[1] if m else "(無名関数)"
+                start = i
+        elif line == "}":
+            out.append((name, start, i - start + 1))
+            start = -1
+    return out
+
+
 def observe():
     long = []
     total = 0
@@ -149,10 +167,15 @@ def observe():
                 if n > LIMIT:
                     long.append({"label": name, "value": n, "path": path, "line": start + 1, "severity": "info"})
             continue
-        is_go = path.endswith(".go")
+        if path.endswith(".go"):
+            for name, start, n in go_functions(read(path)):
+                total += 1
+                if n > LIMIT:
+                    long.append({"label": name, "value": n, "path": path, "line": start + 1, "severity": "info"})
+            continue
         lines = clean_lines(read(path))
         for i, s in enumerate(lines):
-            st = go_start(s) if is_go else ts_start(s)
+            st = ts_start(s)
             if st == None:
                 continue
             name, offset = st

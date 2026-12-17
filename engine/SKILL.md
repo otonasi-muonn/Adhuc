@@ -23,11 +23,11 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
   - `<project>/.adhuc/observers/<id>.star` - this project only; it is shared with the repository. Default when the request is about this project.
   - `~/.adhuc/observers/<id>.star` - all of the user's projects. Use when the user wants it everywhere.
 - `<id>` is the file name: short, lowercase, with `_`. If a file with that name already exists, read it; edit it only if that is what the user asked for, otherwise pick another name.
-- Write `title` and `description`. The description says what is looked at and how (for example "regex approximation, not a parser").
+- Write `title` and `description` in the language the user speaks to you in; labels and units too. The description says what is looked at and how (for example "regex approximation, not a parser").
 
 ## 3. Shape the result for Adhuc
 
-- Prefer `items` with `path` (and `line`): located items appear on the code map, open on click, and combine with other observers on the same file.
+- Prefer `items` with `path` (and `line`): located items light up their files on the code map and open on click; hovering a file lists what every observer says about it, side by side. A list with exactly one valued item per file is drawn as the length of each file's ray (files not in the list have no value, not zero).
 - All values in one `items` list mean the same thing in the unit given by `unit`. Do not mix different measures in one list; return several lists instead.
 - Leave `severity` out for plain data. Use `info` for "worth a look", `warning` only for things the user should check (they go to the Problems panel), `error` only for clear breakage by the observer's own definition. Never use severity to mean good or bad code.
 - Security-like observers report candidates. Never present "nothing found" as "safe". Never put a secret value in a label; mask it.
@@ -36,7 +36,7 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 ## 4. Run it until it works
 
 1. Run `"{{CLI}}" run --root "<project>" --only <id>`.
-2. Fix the observer until its `status` is `"ok"` (or `"skipped"` for a reason you intended). Error messages name the field or line at fault.
+2. The result is `observers[0]` in the printed JSON. Fix the observer until `observers[0].status` is `"ok"` (or `"skipped"` for a reason you intended); `observers[0].error` names the field or line at fault.
 3. Check a few reported items against the files yourself. Patterns approximate; adjust them when the results are off.
 
 ## 5. Report back

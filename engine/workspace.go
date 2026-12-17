@@ -75,7 +75,9 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 	ws := &Workspace{Dir: abs, Scope: scope, root: root, allowed: map[string]bool{}, sizes: map[string]int64{}}
 	for _, p := range candidates {
 		p = path.Clean(p)
-		if ws.allowed[p] {
+		// Observers are about the project, not about Adhuc: its own directory
+		// (the observers themselves) is not part of what they see.
+		if ws.allowed[p] || p == ".adhuc" || strings.HasPrefix(p, ".adhuc/") {
 			continue
 		}
 		// Drops deleted-but-tracked files, submodules, and symlinks leaving root.

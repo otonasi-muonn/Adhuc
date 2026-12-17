@@ -189,7 +189,7 @@ async function refresh(manual: boolean) {
   }
   setState({ ...state, running: true });
   try {
-    const args = ["run", "--root", root];
+    const args = ["run", "--root", root, "--files"];
     if (held.size) {
       args.push("--except", [...held.keys()].join(","));
     }

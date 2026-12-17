@@ -279,9 +279,10 @@ func TestRunCommand(t *testing.T) {
 	}
 
 	_, loc := byID("loc")
-	// 3 lines of Go + 4 of TypeScript + 2 of the project observer; the lock file is not code
-	if loc[0]["value"] != float64(9) {
-		t.Errorf("loc total = %v, want 9", loc[0]["value"])
+	// 3 lines of Go + 4 of TypeScript; the lock file is not code, and the
+	// project's own observers (.adhuc/) are not part of the project
+	if loc[0]["value"] != float64(7) {
+		t.Errorf("loc total = %v, want 7", loc[0]["value"])
 	}
 	_, deps := byID("dependencies")
 	if deps[0]["value"] != float64(2) {
