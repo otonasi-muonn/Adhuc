@@ -35,8 +35,17 @@ const childCommand = "__observe"
 // exitMemory is the exit code of a child that went over its memory limit.
 const exitMemory = 87
 
-// maxChildOutput bounds what the parent accepts from one observer process.
-const maxChildOutput = 64 << 20
+// What the parent accepts, so that observers cannot make the engine (or the
+// editor reading its output) hold an unbounded amount of data:
+//   - maxChildOutput: one observer's result; more is an error for it.
+//   - maxChildStderr: what is kept of its diagnostics; the rest is dropped.
+//   - maxReportBytes: all results together; past it, the largest results are
+//     replaced by an error (see budget).
+const (
+	maxChildOutput = 16 << 20
+	maxChildStderr = 64 << 10
+	maxReportBytes = 32 << 20
+)
 
 // parallel bounds concurrent observer processes: at most 4, and at most half
 // the CPUs so the editor keeps the rest. Worst-case memory for a run is
@@ -76,7 +85,31 @@ func RunAll(ws *Workspace, obs []Observer, limits Limits) []Result {
 		}()
 	}
 	wg.Wait()
+	budget(results, maxReportBytes)
 	return results
+}
+
+// budget keeps all results together under max bytes by leaving out the
+// largest ones, each replaced by an error that says so: one observer with a
+// huge result must not make the whole report too large to read or show.
+func budget(results []Result, max int) {
+	total := 0
+	for _, r := range results {
+		total += r.size
+	}
+	for total > max {
+		big := 0
+		for i := range results {
+			if results[i].size > results[big].size {
+				big = i
+			}
+		}
+		r := results[big]
+		total -= r.size
+		results[big] = Result{ID: r.ID, Source: r.Source, Path: r.Path, Title: r.Title, Status: "error", DurationMs: r.DurationMs,
+			Error:        fmt.Sprintf("its result (%d MB) was left out: the results of all observers together may be at most %d MB", (r.size+1<<20-1)>>20, max>>20),
+			Observations: []Observation{}}
+	}
 }
 
 func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
@@ -84,6 +117,9 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 	fail := func(format string, args ...any) Result {
 		return Result{ID: ob.ID, Source: ob.Source, Path: ob.Path, Title: ob.ID, Status: "error",
 			Error: fmt.Sprintf(format, args...), Observations: []Observation{}, DurationMs: time.Since(start).Milliseconds()}
+	}
+	if ob.Invalid != "" {
+		return fail("%s", ob.Invalid)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -101,8 +137,8 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 		return fail("cannot start the observer process: %v", err)
 	}
 	stdout := &cappedBuffer{max: maxChildOutput}
-	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	stderr := &headBuffer{max: maxChildStderr}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		return fail("cannot start the observer process: %v", err)
 	}
@@ -138,6 +174,7 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 		return fail("the observer process returned something unreadable: %v", err)
 	}
 	res.DurationMs = time.Since(start).Milliseconds()
+	res.size = stdout.Len()
 	res.PeakMemoryMB = int(mem.peak() >> 20)
 	return res
 }
@@ -186,19 +223,44 @@ func limitMemory(limit uint64) {
 	}()
 }
 
+// The buffers below hold a bytes.Buffer in a field instead of embedding it:
+// an embedded one would bring its ReadFrom method along, and io.Copy (which
+// os/exec uses) would call that and never go through the limit in Write.
+
+// headBuffer keeps the first max bytes written to it and drops the rest
+// without failing the writer (an observer process is never blocked on it).
+type headBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *headBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func (b *headBuffer) String() string { return b.buf.String() }
+
+// cappedBuffer accepts at most max bytes; past that, writing fails and
+// overflow is set.
 type cappedBuffer struct {
-	bytes.Buffer
+	buf      bytes.Buffer
 	max      int
 	overflow bool
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > b.max {
+	if b.buf.Len()+len(p) > b.max {
 		b.overflow = true
 		return 0, errors.New("output limit")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
+
+func (b *cappedBuffer) Bytes() []byte { return b.buf.Bytes() }
+func (b *cappedBuffer) Len() int      { return b.buf.Len() }
 
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")

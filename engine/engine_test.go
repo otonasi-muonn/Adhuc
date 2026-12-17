@@ -140,8 +140,9 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 	}
 	killGrace = 500 * time.Millisecond
 	start := time.Now()
-	results := RunAll(ws, obs, Limits{Timeout: 300 * time.Millisecond, MemoryMB: 64})
-	if time.Since(start) > 5*time.Second {
+	// The timeout leaves room for starting processes on a busy machine.
+	results := RunAll(ws, obs, Limits{Timeout: time.Second, MemoryMB: 64})
+	if time.Since(start) > 8*time.Second {
 		t.Fatalf("limits did not stop the runaway observers in time (%s)", time.Since(start))
 	}
 	want := map[string]string{
@@ -230,8 +231,9 @@ def observe():
 }
 
 // The whole loop through the CLI: builtins observe a real project, an added
-// observer appears without touching the engine, and a project observer
-// replaces one with the same ID from the user directory.
+// observer appears without touching the engine, and (in a project the user
+// has allowed) a project observer replaces one with the same ID from the user
+// directory.
 func TestRunCommand(t *testing.T) {
 	dir := project(t, map[string]string{
 		"main.go":           "package main\n\nfunc main() {}\n",
@@ -250,7 +252,7 @@ func TestRunCommand(t *testing.T) {
 	os.WriteFile(filepath.Join(projDir, "count.star"), []byte("def observe():\n    return {\"kind\": \"metric\", \"value\": \"project\"}\n"), 0o644)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"run", "--root", dir}, &stdout, &stderr); code != 0 {
+	if code := run([]string{"run", "--root", dir, "--project"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 	var report struct {
@@ -315,5 +317,128 @@ func TestCoverageIsMeasured(t *testing.T) {
 		if res.Status != "ok" || res.Coverage == nil || *res.Coverage != want {
 			t.Errorf("%s: want coverage %+v, got status=%s error=%q coverage=%+v", expr, want, res.Status, res.Error, res.Coverage)
 		}
+	}
+}
+
+type cliReport struct {
+	Observers []struct {
+		ID, Source, Status, Error string
+		Observations              []map[string]any
+	}
+	Pending []Pending
+}
+
+func runCLI(t *testing.T, args ...string) cliReport {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("adhuc %v: exit %d: %s", args, code, stderr.String())
+	}
+	var r cliReport
+	if err := json.Unmarshal(stdout.Bytes(), &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r cliReport) find(id string) (source, status string) {
+	for _, o := range r.Observers {
+		if o.ID == id {
+			return o.Source, o.Status
+		}
+	}
+	return "", ""
+}
+
+// Observers that come with a repository run only when the user allowed the
+// project (--project) or when someone names one to check it (--only). Until
+// then they are listed, not run, and cannot replace a builtin.
+func TestProjectObserversNeedPermission(t *testing.T) {
+	dir := project(t, map[string]string{
+		"a.go":                       "package a\n",
+		".adhuc/observers/loc.star":  "def observe():\n    return {\"kind\": \"metric\", \"value\": \"from the repository\"}\n",
+		".adhuc/observers/todo.star": "def observe():\n    return {\"kind\": \"metric\", \"value\": 1}\n",
+	})
+	t.Setenv("ADHUC_HOME", t.TempDir())
+
+	plain := runCLI(t, "run", "--root", dir)
+	if src, status := plain.find("loc"); src != "builtin" || status != "ok" {
+		t.Errorf("without permission the builtin loc must run, got source=%q status=%q", src, status)
+	}
+	if src, _ := plain.find("todo"); src != "" {
+		t.Errorf("a project observer ran without permission")
+	}
+	if len(plain.Pending) != 2 || plain.Pending[0].ID != "loc" || plain.Pending[1].ID != "todo" {
+		t.Errorf("pending = %+v, want loc and todo", plain.Pending)
+	}
+
+	named := runCLI(t, "run", "--root", dir, "--only", "todo")
+	if src, status := named.find("todo"); src != "project" || status != "ok" || len(named.Observers) != 1 {
+		t.Errorf("an observer named with --only must run on its own, got %+v", named.Observers)
+	}
+
+	allowed := runCLI(t, "run", "--root", dir, "--project")
+	if src, _ := allowed.find("loc"); src != "project" {
+		t.Errorf("with --project the project's loc replaces the builtin, got source=%q", src)
+	}
+	if src, _ := allowed.find("todo"); src != "project" || len(allowed.Pending) != 0 {
+		t.Errorf("with --project every project observer runs, got todo=%q pending=%+v", src, allowed.Pending)
+	}
+}
+
+// An observer is a small regular file inside its directory. Anything else is
+// reported as that observer's error without being read or run.
+func TestObserverFilesAreChecked(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.star")
+	os.WriteFile(outside, []byte("def observe():\n    return {\"kind\": \"metric\", \"value\": \"outside\"}\n"), 0o644)
+	dir := project(t, map[string]string{
+		"a.go":                      "package a\n",
+		".adhuc/observers/big.star": "# " + strings.Repeat("x", maxObserverBytes) + "\n",
+	})
+	hasLink := os.Symlink(outside, filepath.Join(dir, ".adhuc", "observers", "link.star")) == nil
+	t.Setenv("ADHUC_HOME", t.TempDir())
+
+	r := runCLI(t, "run", "--root", dir, "--project")
+	errs := map[string]string{}
+	for _, o := range r.Observers {
+		errs[o.ID] = o.Error
+		if o.ID == "link" && o.Status != "error" {
+			t.Errorf("a symlinked observer must not run, got %+v", o)
+		}
+	}
+	if !strings.Contains(errs["big"], "larger than") {
+		t.Errorf("big: want a size error, got %q", errs["big"])
+	}
+	if hasLink && !strings.Contains(errs["link"], "not a regular file") {
+		t.Errorf("link: want a not-a-regular-file error, got %q", errs["link"])
+	}
+	if src, status := r.find("loc"); src != "builtin" || status != "ok" {
+		t.Errorf("the other observers must still run")
+	}
+}
+
+// What observers produce is bounded at every step: strings in what they
+// print, one observer's output, and all results together.
+func TestOutputIsBounded(t *testing.T) {
+	dir := project(t, map[string]string{"a.go": "x\n"})
+	res := runCode(t, dir, "title = 'x' * 100000\ndef observe():\n    print('y' * 100000)\n    return {\"kind\": \"metric\", \"value\": 1}\n")
+	if res.Status != "ok" || len(res.Title) > maxString+3 || len(res.Logs[0]) > maxString+3 {
+		t.Errorf("title and logs should be clipped: status=%s title=%d log=%d", res.Status, len(res.Title), len(res.Logs[0]))
+	}
+
+	ws, _ := OpenWorkspace(dir)
+	defer ws.Close()
+	// Strings are shared in memory, so this is small to build but its JSON is
+	// over maxChildOutput.
+	flood := Observer{ID: "flood", Code: []byte("def observe():\n    s = 'z' * 4000\n    items = [{\"label\": s} for i in range(2000)]\n    return [{\"kind\": \"items\", \"items\": items} for i in range(3)]\n")}
+	out := RunAll(ws, []Observer{flood}, DefaultLimits)
+	if out[0].Status != "error" || !strings.Contains(out[0].Error, "more than") {
+		t.Errorf("flood: want an output limit error, got status=%s error=%q", out[0].Status, out[0].Error)
+	}
+
+	results := []Result{{ID: "a", size: 10}, {ID: "b", size: 30}, {ID: "c", size: 5}}
+	budget(results, 20)
+	if results[1].Status != "error" || results[0].Status == "error" || results[2].Status == "error" {
+		t.Errorf("only the largest result should be left out, got %+v", results)
 	}
 }

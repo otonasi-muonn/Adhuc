@@ -4,6 +4,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,51 +26,88 @@ type Observer struct {
 	Source string // "builtin", "user", or "project"
 	Path   string // absolute path of the .star file; empty for builtins
 	Code   []byte
+	// Invalid says why the file cannot be an observer (a link, too large,
+	// unreadable). Such an observer is reported with that error, never run.
+	Invalid string `json:"-"`
 }
 
-type ObserverDir struct {
-	Source string
-	Dir    string
+// maxObserverBytes bounds an observer's source. Observers are short programs;
+// anything larger is a mistake, and is not read into memory to find out.
+const maxObserverBytes = 256 << 10
+
+func builtins() []Observer {
+	entries, _ := builtinObservers.ReadDir("observers")
+	var out []Observer
+	for _, e := range entries {
+		code, _ := builtinObservers.ReadFile("observers/" + e.Name())
+		out = append(out, Observer{ID: strings.TrimSuffix(e.Name(), ".star"), Source: "builtin", Code: code})
+	}
+	return out
 }
 
-// Discover lists observers from the builtins and then each dir in order.
-// Observers in later dirs replace earlier ones with the same ID.
-func Discover(dirs []ObserverDir) ([]Observer, error) {
-	byID := map[string]Observer{}
-	entries, err := builtinObservers.ReadDir("observers")
+// loadObservers reads the observers in base/rel. Reads go through os.Root at
+// base, so neither the directory nor a file can lead outside it (the project
+// for its own observers), and only regular files are used: a .star symlink to
+// some other file is reported, not read. A directory that does not exist has
+// no observers.
+func loadObservers(source, base, rel string) []Observer {
+	root, err := os.OpenRoot(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	dir := filepath.Join(base, rel)
+	if err != nil {
+		return []Observer{{ID: filepath.ToSlash(rel), Source: source, Path: dir, Invalid: "cannot read the observers directory: " + err.Error()}}
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return []Observer{{ID: filepath.ToSlash(rel), Source: source, Path: dir, Invalid: "cannot read the observers directory: " + err.Error()}}
+	}
+	var out []Observer
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".star")
+		if !ok || id == "" || e.IsDir() {
+			continue
+		}
+		ob := Observer{ID: id, Source: source, Path: filepath.Join(dir, e.Name())}
+		ob.Code, err = readObserver(root, filepath.Join(rel, e.Name()), e)
+		if err != nil {
+			ob.Code, ob.Invalid = nil, err.Error()
+		}
+		out = append(out, ob)
+	}
+	return out
+}
+
+func readObserver(root *os.Root, name string, e fs.DirEntry) ([]byte, error) {
+	if !e.Type().IsRegular() {
+		return nil, errors.New("not used as an observer: it is not a regular file (links are not followed)")
+	}
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		code, err := builtinObservers.ReadFile("observers/" + e.Name())
-		if err != nil {
-			return nil, err
-		}
-		id := strings.TrimSuffix(e.Name(), ".star")
-		byID[id] = Observer{ID: id, Source: "builtin", Code: code}
+	defer f.Close()
+	code, err := io.ReadAll(io.LimitReader(f, maxObserverBytes+1))
+	if err != nil {
+		return nil, err
 	}
-	for _, d := range dirs {
-		if d.Dir == "" {
-			continue
-		}
-		entries, err := os.ReadDir(d.Dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			id, ok := strings.CutSuffix(e.Name(), ".star")
-			if !ok || e.IsDir() || id == "" {
-				continue
-			}
-			p := filepath.Join(d.Dir, e.Name())
-			code, err := os.ReadFile(p)
-			if err != nil {
-				return nil, err
-			}
-			byID[id] = Observer{ID: id, Source: d.Source, Path: p, Code: code}
+	if len(code) > maxObserverBytes {
+		return nil, fmt.Errorf("not used as an observer: it is larger than %d KB", maxObserverBytes>>10)
+	}
+	return code, nil
+}
+
+// merge returns one observer per ID; a later layer replaces an earlier one.
+func merge(layers ...[]Observer) []Observer {
+	byID := map[string]Observer{}
+	for _, layer := range layers {
+		for _, o := range layer {
+			byID[o.ID] = o
 		}
 	}
 	out := make([]Observer, 0, len(byID))
@@ -76,7 +115,7 @@ func Discover(dirs []ObserverDir) ([]Observer, error) {
 		out = append(out, o)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return out
 }
 
 type Result struct {
@@ -97,9 +136,15 @@ type Result struct {
 	Coverage *Coverage `json:"coverage,omitempty"`
 	// PeakMemoryMB is measured by the OS (Windows only; 0 elsewhere).
 	PeakMemoryMB int `json:"peakMemoryMB,omitempty"`
+	// size is the result's size as the observer process sent it (see budget).
+	size int
 }
 
-const maxLogLines = 200
+// What an observer prints and the errors it causes are bounded like its results.
+const (
+	maxLogLines   = 200
+	maxErrorBytes = 16 << 10
+)
 
 var fileOptions = &syntax.FileOptions{
 	Set:             true,
@@ -124,9 +169,9 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 	fail := func(err error) Result {
 		var evalErr *starlark.EvalError
 		if errors.As(err, &evalErr) {
-			res.Error = evalErr.Backtrace()
+			res.Error = clip(evalErr.Backtrace(), maxErrorBytes)
 		} else {
-			res.Error = err.Error()
+			res.Error = clip(err.Error(), maxErrorBytes)
 		}
 		res.Status = "error"
 		return res
@@ -136,7 +181,7 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 		Name: ob.ID,
 		Print: func(_ *starlark.Thread, msg string) {
 			if len(res.Logs) < maxLogLines {
-				res.Logs = append(res.Logs, msg)
+				res.Logs = append(res.Logs, clip(msg, maxString))
 			}
 		},
 		Load: func(*starlark.Thread, string) (starlark.StringDict, error) {
@@ -151,10 +196,10 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 		return fail(err)
 	}
 	if t, ok := globals["title"].(starlark.String); ok && t != "" {
-		res.Title = string(t)
+		res.Title = clip(string(t), maxString)
 	}
 	if d, ok := globals["description"].(starlark.String); ok {
-		res.Description = string(d)
+		res.Description = clip(string(d), maxString)
 	}
 	fn, ok := globals["observe"].(*starlark.Function)
 	if !ok {

@@ -17,8 +17,8 @@ import (
 // EngineVersion identifies this build. SkillVersion changes whenever the
 // skill text changes, so an installed skill can tell it is out of date.
 const (
-	EngineVersion = "0.2.0"
-	SkillVersion  = 2
+	EngineVersion = "0.3.0"
+	SkillVersion  = 3
 )
 
 //go:embed GUIDE.md
@@ -36,6 +36,14 @@ type Report struct {
 	Files     []File            `json:"files,omitempty"` // with --files: the base of the code map
 	Dirs      map[string]string `json:"dirs"`
 	Observers []Result          `json:"observers"`
+	// Pending lists the project's own observers that were found but not run
+	// (see observe): they are not part of this report.
+	Pending []Pending `json:"pending,omitempty"`
+}
+
+type Pending struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
 }
 
 func main() {
@@ -43,7 +51,7 @@ func main() {
 }
 
 const usage = `usage:
-  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--files] [--timeout 10s] [--memory 256]
+  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--project] [--files] [--timeout 10s] [--memory 256]
                      observe a project and print the observations as JSON
   adhuc guide        print how to write an observer (the observation standard)
   adhuc version      print the engine, standard, and skill versions as JSON
@@ -53,6 +61,11 @@ const usage = `usage:
 Observers are loaded from the builtins, then $ADHUC_HOME/observers
 (default ~/.adhuc/observers), then <root>/.adhuc/observers.
 An observer with the same file name replaces the earlier one.
+
+The project's own observers (<root>/.adhuc/observers) come with the
+repository, so a plain "adhuc run" does not run them: it lists them under
+"pending". They run with --project (for projects the user has allowed), and
+an observer named with --only always runs, to check the one you are writing.
 `
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -85,13 +98,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		root := fs.String("root", ".", "project directory to observe")
 		only := fs.String("only", "", "run only these observers (comma-separated IDs)")
 		except := fs.String("except", "", "do not run these observers (comma-separated IDs)")
+		project := fs.Bool("project", false, "also run the project's own observers (<root>/.adhuc/observers); pass it only for projects the user has allowed")
 		withFiles := fs.Bool("files", false, "include the visible files and their sizes (for the code map)")
 		timeout := fs.Duration("timeout", DefaultLimits.Timeout, "time limit per observer")
 		memory := fs.Int("memory", DefaultLimits.MemoryMB, "memory limit per observer, in MB")
 		if err := fs.Parse(args[1:]); err != nil {
 			return 2
 		}
-		report, err := observe(*root, idSet(*only), idSet(*except), Limits{Timeout: *timeout, MemoryMB: *memory})
+		report, err := observe(*root, selection{only: idSet(*only), except: idSet(*except), project: *project}, Limits{Timeout: *timeout, MemoryMB: *memory})
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)
 			return 1
@@ -125,30 +139,42 @@ func idSet(list string) map[string]bool {
 	return set
 }
 
-func observe(root string, only, except map[string]bool, limits Limits) (*Report, error) {
+func observe(root string, sel selection, limits Limits) (*Report, error) {
 	ws, err := OpenWorkspace(root)
 	if err != nil {
 		return nil, err
 	}
 	defer ws.Close()
 	dirs := map[string]string{"project": filepath.Join(ws.Dir, ".adhuc", "observers")}
+	var user []Observer
 	if home := adhucHome(); home != "" {
 		dirs["user"] = filepath.Join(home, "observers")
+		user = loadObservers("user", dirs["user"], ".")
 	}
-	all, err := Discover([]ObserverDir{
-		{Source: "user", Dir: dirs["user"]},
-		{Source: "project", Dir: dirs["project"]},
-	})
-	if err != nil {
-		return nil, err
+	// A project's own observers come with the repository, so they are not run
+	// just because the folder was observed: only when the user has allowed this
+	// project (--project), or when someone names them (--only) to check one.
+	// Until then they cannot replace a builtin or user observer either.
+	var project []Observer
+	var pending []Pending
+	for _, o := range loadObservers("project", ws.Dir, filepath.Join(".adhuc", "observers")) {
+		if sel.except[o.ID] {
+			continue
+		}
+		if sel.project || sel.only[o.ID] {
+			project = append(project, o)
+		} else {
+			pending = append(pending, Pending{ID: o.ID, Path: o.Path})
+		}
 	}
+	all := merge(builtins(), user, project)
 	var obs []Observer
 	for _, o := range all {
-		if (len(only) == 0 || only[o.ID]) && !except[o.ID] {
+		if (len(sel.only) == 0 || sel.only[o.ID]) && !sel.except[o.ID] {
 			obs = append(obs, o)
 		}
 	}
-	for id := range only {
+	for id := range sel.only {
 		if !hasID(all, id) {
 			return nil, fmt.Errorf("no observer with ID %q", id)
 		}
@@ -162,7 +188,14 @@ func observe(root string, only, except map[string]bool, limits Limits) (*Report,
 		Files:     ws.FileList(),
 		Dirs:      dirs,
 		Observers: RunAll(ws, obs, limits),
+		Pending:   pending,
 	}, nil
+}
+
+// selection is which observers a run includes (see the run flags).
+type selection struct {
+	only, except map[string]bool
+	project      bool
 }
 
 func hasID(obs []Observer, id string) bool {

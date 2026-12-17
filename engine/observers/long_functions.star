@@ -1,5 +1,5 @@
 title = "長い関数"
-description = "60 行を超える関数（Go / TypeScript / JavaScript / Python）。括弧やインデントの数え上げによる近似で、構文解析ではありません。長いこと自体は良し悪しではなく、見ておく候補です。"
+description = "60 行を超える関数（Go / TypeScript / JavaScript / Python）。括弧やインデントの数え上げによる近似で、構文解析ではありません。ファイル全体を包むだけの無名関数（即時実行関数など）は関数として数えません。長いこと自体は良し悪しではなく、見ておく候補です。"
 
 LIMIT = 60
 KEYWORDS = {
@@ -152,6 +152,16 @@ def go_functions(text):
     return out
 
 
+def code_span(lines):
+    """空でない最初と最後の行。"""
+    first, last = -1, -1
+    for i, s in enumerate(lines):
+        if s.strip():
+            if first < 0:
+                first = i
+            last = i
+    return first, last
+
 def observe():
     long = []
     total = 0
@@ -174,18 +184,23 @@ def observe():
                     long.append({"label": name, "value": n, "path": path, "line": start + 1, "severity": "info"})
             continue
         lines = clean_lines(read(path))
+        first, last = code_span(lines)
         for i, s in enumerate(lines):
             st = ts_start(s)
             if st == None:
                 continue
             name, offset = st
-            total += 1
             if offset < 0:
+                total += 1
                 continue  # 式本体のアロー関数。長さは数えない
             end = find_end(lines, i, offset)
             if end < 0:
+                total += 1
                 unparsed += 1
                 continue
+            if name == "(無名関数)" and i - first <= 3 and last - end <= 3:
+                continue  # ファイル全体を包むだけの関数（モジュールの包み）
+            total += 1
             n = end - i + 1
             if n > LIMIT:
                 long.append({"label": name, "value": n, "path": path, "line": i + 1, "severity": "info"})

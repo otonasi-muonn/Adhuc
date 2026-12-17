@@ -20,7 +20,7 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 
 - Restate what the user wants to see as a question the project's files can answer (file names and contents). Observers cannot see git history, the network, the clock, or run commands; if the request needs those, say so instead of approximating silently.
 - Choose the place, and tell the user which one you chose:
-  - `<project>/.adhuc/observers/<id>.star` - this project only; it is shared with the repository. Default when the request is about this project.
+  - `<project>/.adhuc/observers/<id>.star` - this project only; it is shared with the repository. Default when the request is about this project. Adhuc runs a project's observers only after the user allows that project once in VS Code.
   - `~/.adhuc/observers/<id>.star` - all of the user's projects. Use when the user wants it everywhere.
 - `<id>` is the file name: short, lowercase, with `_`. If a file with that name already exists, read it; edit it only if that is what the user asked for, otherwise pick another name.
 - Write `title` and `description` in the language the user speaks to you in; labels and units too. The description says what is looked at and how (for example "regex approximation, not a parser").
@@ -35,10 +35,10 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 
 ## 4. Run it until it works
 
-1. Run `"{{CLI}}" run --root "<project>" --only <id>`.
+1. Run `"{{CLI}}" run --root "<project>" --only <id>`. Always name the observer with `--only`: it runs that one even in a project not allowed yet. Do not pass `--project`; it runs every observer that came with the repository, and is for Adhuc once the user has allowed the project.
 2. The result is `observers[0]` in the printed JSON. Fix the observer until `observers[0].status` is `"ok"` (or `"skipped"` for a reason you intended); `observers[0].error` names the field or line at fault.
 3. Check a few reported items against the files yourself. Patterns approximate; adjust them when the results are off.
 
 ## 5. Report back
 
-Tell the user, briefly: what the observer shows, where the file is, its known limits, and that Adhuc shows it automatically (it appears on the shelf at the bottom of the Adhuc panel).
+Tell the user, briefly: what the observer shows, where the file is, its known limits, and that Adhuc shows it automatically (it appears on the shelf at the bottom of the Adhuc panel). For a project observer, add that if Adhuc asks whether to run this project's observers, they need to allow it once.

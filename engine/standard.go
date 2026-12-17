@@ -65,10 +65,7 @@ func toJSON(v starlark.Value, at string) (any, error) {
 		}
 		return f, nil
 	case starlark.String:
-		if len(v) > maxString {
-			return strings.ToValidUTF8(string(v[:maxString]), "") + "…", nil
-		}
-		return string(v), nil
+		return clip(string(v), maxString), nil
 	case *starlark.List:
 		return seqToJSON(v, v.Len(), at)
 	case starlark.Tuple:
@@ -354,4 +351,12 @@ func location(in, out map[string]any, at string, ws *Workspace) error {
 		out["line"] = n
 	}
 	return nil
+}
+
+// clip cuts s to at most n bytes plus "…", without leaving half a character.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "…"
 }

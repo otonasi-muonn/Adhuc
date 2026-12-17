@@ -24,12 +24,18 @@ const maxReadBytes = 4 << 20
 // opening a home directory does not mean reading all of it.
 const maxWalkFiles = 20000
 
+// maxFiles caps the visible files of a git repository. Every observer process
+// receives the list and the code map draws it, so it is bounded like any
+// other output (a very large monorepo is observed in part: Scope.Truncated).
+const maxFiles = 100000
+
 // Scope says how the set of visible files was decided, so that "nothing
 // found" can be told apart from "not looked at".
 type Scope struct {
 	// "git": the files git would track (tracked + untracked, not ignored).
 	// "walk": not a git repository; every file except hidden ones and
 	// dependency directories, up to maxWalkFiles.
+	// Truncated: there were more files than the limit; the rest is not seen.
 	Mode      string `json:"mode"`
 	Truncated bool   `json:"truncated,omitempty"`
 }
@@ -79,6 +85,10 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 		// (the observers themselves) is not part of what they see.
 		if ws.allowed[p] || p == ".adhuc" || strings.HasPrefix(p, ".adhuc/") {
 			continue
+		}
+		if len(ws.files) == maxFiles {
+			ws.Scope.Truncated = true
+			break
 		}
 		// Drops deleted-but-tracked files, submodules, and symlinks leaving root.
 		info, err := root.Stat(filepath.FromSlash(p))
