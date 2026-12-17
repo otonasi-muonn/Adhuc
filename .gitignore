@@ -1,0 +1,5 @@
+# build output
+extension/out/
+extension/bin/
+extension/node_modules/
+*.vsix

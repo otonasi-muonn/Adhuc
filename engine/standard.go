@@ -1,0 +1,344 @@
+package main
+
+// The observation standard (v0).
+//
+// An observer returns one observation or a list of them. An observation is a
+// JSON object whose "kind" selects a generic representation; the renderer
+// knows these kinds, never individual observers:
+//
+//	metric   {"kind","label"?,"value": number|string,"unit"?}
+//	bars     {"kind","label"?,"unit"?,"items": [{"label","value": number,"path"?,"line"?}]}
+//	table    {"kind","label"?,"columns": [string],"rows": [[scalar]]}
+//	findings {"kind","label"?,"items": [{"message","path"?,"line"?,"severity"?}]}
+//
+// Validation is strict (unknown fields are errors) because most observers are
+// written by people or AIs who have never read this file.
+
+import (
+	"fmt"
+	"math"
+	"path"
+	"sort"
+	"strings"
+
+	"go.starlark.net/starlark"
+)
+
+const StandardVersion = 0
+
+// maxEntries caps items/rows per observation; the rest is dropped and
+// "truncated" is set so the UI can say so.
+const maxEntries = 2000
+
+type Observation = map[string]any
+
+// toJSON converts a Starlark value into plain JSON-compatible Go values.
+func toJSON(v starlark.Value, at string) (any, error) {
+	switch v := v.(type) {
+	case starlark.NoneType:
+		return nil, nil
+	case starlark.Bool:
+		return bool(v), nil
+	case starlark.Int:
+		if i, ok := v.Int64(); ok {
+			return i, nil
+		}
+		return nil, fmt.Errorf("%s: integer %s is too large", at, v)
+	case starlark.Float:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, fmt.Errorf("%s: %v is not a finite number", at, f)
+		}
+		return f, nil
+	case starlark.String:
+		return string(v), nil
+	case *starlark.List:
+		return seqToJSON(v, v.Len(), at)
+	case starlark.Tuple:
+		return seqToJSON(v, v.Len(), at)
+	case *starlark.Dict:
+		out := make(map[string]any, v.Len())
+		for _, item := range v.Items() {
+			k, ok := starlark.AsString(item[0])
+			if !ok {
+				return nil, fmt.Errorf("%s: dict keys must be strings, got %s", at, item[0].Type())
+			}
+			val, err := toJSON(item[1], at+"."+k)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = val
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%s: a %s cannot be part of an observation", at, v.Type())
+}
+
+func seqToJSON(seq starlark.Indexable, n int, at string) ([]any, error) {
+	out := make([]any, n)
+	for i := range n {
+		val, err := toJSON(seq.Index(i), fmt.Sprintf("%s[%d]", at, i))
+		if err != nil {
+			return nil, err
+		}
+		out[i] = val
+	}
+	return out, nil
+}
+
+// Normalize validates what observe() returned and turns it into observations.
+func Normalize(v starlark.Value) ([]Observation, error) {
+	if v == starlark.None {
+		return nil, fmt.Errorf("observe() returned None: return an observation dict such as {\"kind\": \"metric\", \"value\": 1}, or a list of them")
+	}
+	raw, err := toJSON(v, "result")
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := raw.(map[string]any); ok {
+		o, err := validateObservation(m, "result")
+		if err != nil {
+			return nil, err
+		}
+		return []Observation{o}, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("result: observe() must return a dict or a list of dicts, got %T", raw)
+	}
+	out := make([]Observation, 0, len(list))
+	for i, item := range list {
+		at := fmt.Sprintf("result[%d]", i)
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: must be a dict with a \"kind\"", at)
+		}
+		o, err := validateObservation(m, at)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, nil
+}
+
+var kindFields = map[string][]string{
+	"metric":   {"kind", "label", "value", "unit"},
+	"bars":     {"kind", "label", "unit", "items"},
+	"table":    {"kind", "label", "columns", "rows"},
+	"findings": {"kind", "label", "items"},
+}
+
+var severities = map[string]bool{"info": true, "warning": true, "error": true}
+
+func validateObservation(m map[string]any, at string) (Observation, error) {
+	kind, _ := m["kind"].(string)
+	fields, ok := kindFields[kind]
+	if !ok {
+		return nil, fmt.Errorf("%s.kind: must be one of %s, got %v", at, kindList(), m["kind"])
+	}
+	if err := onlyFields(m, at, fields...); err != nil {
+		return nil, err
+	}
+	o := Observation{"kind": kind}
+	if err := optString(m, o, "label", at); err != nil {
+		return nil, err
+	}
+
+	switch kind {
+	case "metric":
+		switch m["value"].(type) {
+		case int64, float64, string:
+			o["value"] = m["value"]
+		default:
+			return nil, fmt.Errorf("%s.value: must be a number or a string", at)
+		}
+		if err := optString(m, o, "unit", at); err != nil {
+			return nil, err
+		}
+
+	case "bars":
+		if err := optString(m, o, "unit", at); err != nil {
+			return nil, err
+		}
+		items, err := entries(m, o, "items", at)
+		if err != nil {
+			return nil, err
+		}
+		for i, raw := range items {
+			iat := fmt.Sprintf("%s.items[%d]", at, i)
+			it, ok := raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s: must be a dict like {\"label\": \"a.go\", \"value\": 3}", iat)
+			}
+			if err := onlyFields(it, iat, "label", "value", "path", "line"); err != nil {
+				return nil, err
+			}
+			out := map[string]any{}
+			if err := reqString(it, out, "label", iat); err != nil {
+				return nil, err
+			}
+			switch it["value"].(type) {
+			case int64, float64:
+				out["value"] = it["value"]
+			default:
+				return nil, fmt.Errorf("%s.value: must be a number", iat)
+			}
+			if err := location(it, out, iat); err != nil {
+				return nil, err
+			}
+			items[i] = out
+		}
+		o["items"] = items
+
+	case "table":
+		rawCols, ok := m["columns"].([]any)
+		if !ok || len(rawCols) == 0 {
+			return nil, fmt.Errorf("%s.columns: must be a non-empty list of strings", at)
+		}
+		for i, c := range rawCols {
+			if _, ok := c.(string); !ok {
+				return nil, fmt.Errorf("%s.columns[%d]: must be a string", at, i)
+			}
+		}
+		o["columns"] = rawCols
+		rows, err := entries(m, o, "rows", at)
+		if err != nil {
+			return nil, err
+		}
+		for i, raw := range rows {
+			rat := fmt.Sprintf("%s.rows[%d]", at, i)
+			row, ok := raw.([]any)
+			if !ok || len(row) != len(rawCols) {
+				return nil, fmt.Errorf("%s: must be a list of %d values (one per column)", rat, len(rawCols))
+			}
+			for j, cell := range row {
+				switch cell.(type) {
+				case nil, bool, int64, float64, string:
+				default:
+					return nil, fmt.Errorf("%s[%d]: cells must be strings, numbers, booleans, or None", rat, j)
+				}
+			}
+		}
+		o["rows"] = rows
+
+	case "findings":
+		items, err := entries(m, o, "items", at)
+		if err != nil {
+			return nil, err
+		}
+		for i, raw := range items {
+			iat := fmt.Sprintf("%s.items[%d]", at, i)
+			it, ok := raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s: must be a dict like {\"message\": \"...\", \"path\": \"a.go\", \"line\": 3}", iat)
+			}
+			if err := onlyFields(it, iat, "message", "path", "line", "severity"); err != nil {
+				return nil, err
+			}
+			out := map[string]any{"severity": "info"}
+			if err := reqString(it, out, "message", iat); err != nil {
+				return nil, err
+			}
+			if s, ok := it["severity"]; ok {
+				if str, _ := s.(string); !severities[str] {
+					return nil, fmt.Errorf("%s.severity: must be \"info\", \"warning\", or \"error\"", iat)
+				}
+				out["severity"] = s
+			}
+			if err := location(it, out, iat); err != nil {
+				return nil, err
+			}
+			items[i] = out
+		}
+		o["items"] = items
+	}
+	return o, nil
+}
+
+func kindList() string {
+	kinds := make([]string, 0, len(kindFields))
+	for k := range kindFields {
+		kinds = append(kinds, fmt.Sprintf("%q", k))
+	}
+	sort.Strings(kinds)
+	return strings.Join(kinds, ", ")
+}
+
+func onlyFields(m map[string]any, at string, allowed ...string) error {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		found := false
+		for _, a := range allowed {
+			if k == a {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%s: unknown field %q (allowed: %s)", at, k, strings.Join(allowed, ", "))
+		}
+	}
+	return nil
+}
+
+func optString(in, out map[string]any, key, at string) error {
+	v, ok := in[key]
+	if !ok || v == nil {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("%s.%s: must be a string", at, key)
+	}
+	out[key] = s
+	return nil
+}
+
+func reqString(in, out map[string]any, key, at string) error {
+	if s, ok := in[key].(string); ok {
+		out[key] = s
+		return nil
+	}
+	return fmt.Errorf("%s.%s: required, must be a string", at, key)
+}
+
+// entries returns m[key] as a list capped at maxEntries, marking truncation on o.
+func entries(m map[string]any, o Observation, key, at string) ([]any, error) {
+	list, ok := m[key].([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s.%s: required, must be a list", at, key)
+	}
+	if len(list) > maxEntries {
+		list = list[:maxEntries]
+		o["truncated"] = true
+	}
+	return list, nil
+}
+
+// location validates optional path/line. Paths are workspace-relative with "/".
+func location(in, out map[string]any, at string) error {
+	if v, ok := in["path"]; ok && v != nil {
+		p, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%s.path: must be a string", at)
+		}
+		p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
+		if path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, ":") {
+			return fmt.Errorf("%s.path: must be a path inside the workspace like \"src/app.ts\", got %q", at, v)
+		}
+		out["path"] = p
+	}
+	if v, ok := in["line"]; ok && v != nil {
+		n, ok := v.(int64)
+		if !ok || n < 1 {
+			return fmt.Errorf("%s.line: must be an integer >= 1", at)
+		}
+		out["line"] = n
+	}
+	return nil
+}

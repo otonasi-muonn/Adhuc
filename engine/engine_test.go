@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// project creates a git repository with the given files and returns its path.
+func project(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	return dir
+}
+
+func runCode(t *testing.T, dir, code string) Result {
+	t.Helper()
+	ws, err := OpenWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ws.Close() })
+	return Run(ws, Observer{ID: "t", Source: "project", Code: []byte(code)}, 2*time.Second)
+}
+
+func TestAccessIsLimitedToWorkspaceFiles(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	os.WriteFile(outside, []byte("secret"), 0o644)
+	dir := project(t, map[string]string{
+		"a.go":       "package a\n",
+		".gitignore": ".env\n",
+		".env":       "TOKEN=xyz\n",
+	})
+	link := filepath.Join(dir, "link.txt")
+	hasLink := os.Symlink(outside, link) == nil
+
+	res := runCode(t, dir, `
+def observe():
+    return {"kind": "table", "columns": ["path"], "rows": [[p] for p in files()]}
+`)
+	if res.Status != "ok" {
+		t.Fatal(res.Error)
+	}
+	listed := map[string]bool{}
+	for _, r := range res.Observations[0]["rows"].([]any) {
+		listed[r.([]any)[0].(string)] = true
+	}
+	if !listed["a.go"] || !listed[".gitignore"] {
+		t.Errorf("expected workspace files to be listed, got %v", listed)
+	}
+	if listed[".env"] || listed["link.txt"] {
+		t.Errorf("ignored files and links leaving the workspace must not be listed, got %v", listed)
+	}
+
+	denied := []string{"../secret.txt", outside, ".env", "a.go/../../x", ".git/config"}
+	if hasLink {
+		denied = append(denied, "link.txt")
+	}
+	for _, p := range denied {
+		res := runCode(t, dir, "def observe():\n    return {\"kind\": \"metric\", \"value\": read("+jsonString(p)+")}\n")
+		if res.Status != "error" || !strings.Contains(res.Error, "not a file in this workspace") {
+			t.Errorf("read(%q) should be denied, got status=%s error=%q obs=%v", p, res.Status, res.Error, res.Observations)
+		}
+	}
+}
+
+func TestFailuresAreIsolatedAndReported(t *testing.T) {
+	dir := project(t, map[string]string{"a.go": "x\n"})
+	ws, _ := OpenWorkspace(dir)
+	defer ws.Close()
+	obs := []Observer{
+		{ID: "loop", Code: []byte("def observe():\n    while True:\n        pass\n")},
+		{ID: "crash", Code: []byte("def observe():\n    return 1 // 0\n")},
+		{ID: "syntax", Code: []byte("def observe(:\n")},
+		{ID: "missing", Code: []byte("x = 1\n")},
+		{ID: "none", Code: []byte("def observe():\n    pass\n")},
+		{ID: "good", Code: []byte("def observe():\n    print('hi')\n    return {\"kind\": \"metric\", \"value\": len(files())}\n")},
+	}
+	start := time.Now()
+	results := RunAll(ws, obs, 300*time.Millisecond)
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("timeout did not stop the infinite loop")
+	}
+	want := map[string]string{
+		"loop":    "timed out",
+		"crash":   "division by zero",
+		"syntax":  "syntax.star:1", // parse errors point at the line
+		"missing": "def observe()",
+		"none":    "returned None",
+	}
+	for _, r := range results {
+		if r.ID == "good" {
+			if r.Status != "ok" || r.Observations[0]["value"] != int64(1) || len(r.Logs) != 1 {
+				t.Errorf("good observer was affected: %+v", r)
+			}
+			continue
+		}
+		if r.Status != "error" || !strings.Contains(r.Error, want[r.ID]) {
+			t.Errorf("%s: want error containing %q, got status=%s error=%q", r.ID, want[r.ID], r.Status, r.Error)
+		}
+	}
+}
+
+func TestStandardValidation(t *testing.T) {
+	dir := project(t, map[string]string{"a.go": "x\n"})
+	invalid := map[string]string{
+		`{"kind": "pie", "value": 1}`:                                             `kind: must be one of`,
+		`{"kind": "metric", "value": 1, "lable": "x"}`:                            `unknown field "lable"`,
+		`{"kind": "metric", "value": [1]}`:                                        `value: must be a number or a string`,
+		`{"kind": "bars", "items": [{"label": "a", "value": "3"}]}`:               `items[0].value: must be a number`,
+		`{"kind": "bars", "items": [{"label": "a", "value": 1, "path": "../x"}]}`: `items[0].path`,
+		`{"kind": "table", "columns": ["a", "b"], "rows": [["x"]]}`:               `rows[0]: must be a list of 2 values`,
+		`{"kind": "findings", "items": [{"message": "m", "severity": "fatal"}]}`:  `severity`,
+		`{"kind": "findings", "items": [{"message": "m", "line": 0}]}`:            `line: must be an integer >= 1`,
+		`[{"kind": "metric", "value": 1}, 3]`:                                     `result[1]: must be a dict`,
+		`{"kind": "metric", "value": float("nan")}`:                               `not a finite number`,
+		`{"kind": "metric", "value": files}`:                                      `cannot be part of an observation`,
+	}
+	for ret, want := range invalid {
+		res := runCode(t, dir, "def observe():\n    return "+ret+"\n")
+		if res.Status != "error" || !strings.Contains(res.Error, want) {
+			t.Errorf("return %s: want error containing %q, got status=%s error=%q", ret, want, res.Status, res.Error)
+		}
+	}
+
+	res := runCode(t, dir, `
+def observe():
+    return [
+        {"kind": "metric", "label": "n", "value": 2.5, "unit": "x"},
+        {"kind": "bars", "items": [{"label": "f", "value": i, "path": "src\\a.go", "line": 1} for i in range(2500)]},
+        {"kind": "findings", "items": [{"message": "m"}]},
+    ]
+`)
+	if res.Status != "ok" {
+		t.Fatal(res.Error)
+	}
+	bars := res.Observations[1]
+	items := bars["items"].([]any)
+	if len(items) != maxEntries || bars["truncated"] != true {
+		t.Errorf("bars should be truncated to %d, got %d truncated=%v", maxEntries, len(items), bars["truncated"])
+	}
+	if p := items[0].(map[string]any)["path"]; p != "src/a.go" {
+		t.Errorf("path should be normalized to slashes, got %v", p)
+	}
+	if sev := res.Observations[2]["items"].([]any)[0].(map[string]any)["severity"]; sev != "info" {
+		t.Errorf("severity should default to info, got %v", sev)
+	}
+}
+
+// The whole loop through the CLI: builtins observe a real project, an added
+// observer appears without touching the engine, and a project observer
+// replaces one with the same ID from the user directory.
+func TestRunCommand(t *testing.T) {
+	dir := project(t, map[string]string{
+		"main.go":           "package main\n\nfunc main() {}\n",
+		"web/app.ts":        "a\nb\nc\nd\n",
+		"package-lock.json": strings.Repeat("{}\n", 1000),
+		"package.json":      `{"dependencies": {"react": "^18.0.0"}, "devDependencies": {"vite": "5.0.0"}}`,
+	})
+	home := t.TempDir()
+	t.Setenv("ADHUC_HOME", home)
+	userDir := filepath.Join(home, "observers")
+	projDir := filepath.Join(dir, ".adhuc", "observers")
+	os.MkdirAll(userDir, 0o755)
+	os.MkdirAll(projDir, 0o755)
+	os.WriteFile(filepath.Join(userDir, "count.star"), []byte("def observe():\n    return {\"kind\": \"metric\", \"value\": \"user\"}\n"), 0o644)
+	os.WriteFile(filepath.Join(userDir, "mine.star"), []byte("title = \"Mine\"\ndef observe():\n    return {\"kind\": \"metric\", \"value\": len(files(\"*.ts\"))}\n"), 0o644)
+	os.WriteFile(filepath.Join(projDir, "count.star"), []byte("def observe():\n    return {\"kind\": \"metric\", \"value\": \"project\"}\n"), 0o644)
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"run", "--root", dir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	var report struct {
+		Version   int
+		Observers []struct {
+			ID, Source, Title, Status, Error string
+			Observations                     []map[string]any
+		}
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for i, o := range report.Observers {
+		if o.Status != "ok" {
+			t.Errorf("%s failed: %s", o.ID, o.Error)
+		}
+		got[o.ID] = i
+	}
+	byID := func(id string) (src string, obs []map[string]any) {
+		i, ok := got[id]
+		if !ok {
+			t.Fatalf("observer %q missing from %v", id, got)
+		}
+		return report.Observers[i].Source, report.Observers[i].Observations
+	}
+
+	_, loc := byID("loc")
+	// 3 lines of Go + 4 of TypeScript + 2 of the project observer; the lock file is not code
+	if loc[0]["value"] != float64(9) {
+		t.Errorf("loc total = %v, want 9", loc[0]["value"])
+	}
+	_, deps := byID("dependencies")
+	if deps[0]["value"] != float64(2) {
+		t.Errorf("direct dependencies = %v, want 2", deps[0]["value"])
+	}
+	if src, obs := byID("mine"); src != "user" || obs[0]["value"] != float64(1) {
+		t.Errorf("user observer: source=%s obs=%v", src, obs)
+	}
+	if src, obs := byID("count"); src != "project" || obs[0]["value"] != "project" {
+		t.Errorf("project observer should override the user one: source=%s obs=%v", src, obs)
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
