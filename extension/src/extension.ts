@@ -59,6 +59,32 @@ let state: ViewState = { type: "state", running: false, generation: 0 };
 let running = false;
 let rerun = false;
 let timer: NodeJS.Timeout | undefined;
+const OBSERVER_POLL_MS = 2000;
+let observerSignature = "";
+
+// Names, times and sizes of the observer files: changes when one is added,
+// edited, or removed.
+function observerFiles(): string {
+  const root = workspaceRoot();
+  const dirs = [userObserverDir(), ...(root ? [path.join(root, ".adhuc", "observers")] : [])];
+  return dirs
+    .map((dir) => {
+      try {
+        return fs
+          .readdirSync(dir)
+          .filter((n) => n.endsWith(".star"))
+          .sort()
+          .map((n) => {
+            const st = fs.statSync(path.join(dir, n), { throwIfNoEntry: false });
+            return `${n}:${st?.mtimeMs}:${st?.size}`;
+          })
+          .join(",");
+      } catch {
+        return "-";
+      }
+    })
+    .join("|");
+}
 
 // Observers that went over the time or memory limit are not run again on
 // every change until their file changes (or the user asks): one runaway
@@ -170,6 +196,18 @@ export function activate(ctx: vscode.ExtensionContext) {
   userWatcher.onDidChange(scheduleRefresh);
   userWatcher.onDidCreate(scheduleRefresh);
   userWatcher.onDidDelete(scheduleRefresh);
+
+  // Observers are also checked on a timer. They are what AI agents write,
+  // often into a .adhuc/observers folder that did not exist when watching
+  // began, and file watchers do not report changes in such folders everywhere
+  // (in CI on Linux, a new .adhuc/observers/x.star caused no event at all).
+  observerSignature = observerFiles();
+  const poll = setInterval(() => {
+    if (observerFiles() !== observerSignature) {
+      scheduleRefresh();
+    }
+  }, OBSERVER_POLL_MS);
+  ctx.subscriptions.push({ dispose: () => clearInterval(poll) });
 
   ctx.subscriptions.push(
     diagnostics,
@@ -286,6 +324,7 @@ async function refresh(manual: boolean) {
     return;
   }
   running = true;
+  observerSignature = observerFiles();
   if (manual) {
     held.clear();
   }
