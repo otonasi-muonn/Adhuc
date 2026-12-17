@@ -172,8 +172,18 @@
       ),
       ob.description ? h("p", { class: "desc" }, ob.description) : null,
       ob.status === "error" ? h("pre", { class: "error" }, ob.error) : body,
+      ob.tooLarge && ob.tooLarge.length
+        ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`)
+        : null,
       ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
     );
+  }
+
+  // What "files" means, so that an empty result can be told apart from an unobserved file.
+  function scopeText(report) {
+    return report.scope.mode === "git"
+      ? "git が管理するファイル（追跡中、または未追跡で .gitignore の対象外）だけを観測しています"
+      : `git リポジトリではないため、隠しファイル・node_modules を除くファイルを観測しています${report.scope.truncated ? "（ファイル数の上限で打ち切り）" : ""}`;
   }
 
   let lastState = null;
@@ -186,7 +196,7 @@
       { class: "top" },
       h("div", { class: "brand" }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "Code into Magic, Logic into Art.")),
       h("span", { class: "spacer" }),
-      report ? h("span", { class: "meta" }, `${report.observers.length} 個の観測 · ${report.fileCount.toLocaleString()} files`) : null,
+      report ? h("span", { class: "meta", title: scopeText(report) }, `${report.observers.length} 個の観測 · ${report.fileCount.toLocaleString()} files${report.scope.mode === "git" ? "" : "（git 管理外）"}${report.scope.truncated ? "・上限で打ち切り" : ""}`) : null,
       h("span", { class: "meta running" }, state.running ? "観測中…" : ""),
       h("button", { onclick: () => vscode.postMessage({ type: "newObserver" }) }, "＋ 観測方法を追加"),
       h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),

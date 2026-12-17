@@ -17,6 +17,13 @@
     "onStartupFinished"
   ],
   "main": "./out/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Adhuc はフォルダを開くと、そのプロジェクトの .adhuc/observers にある観測プログラムを実行します。"
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "commands": [
       {
@@ -41,6 +48,7 @@
         "adhuc.enginePath": {
           "type": "string",
           "default": "",
+          "scope": "machine",
           "description": "adhuc エンジンの実行ファイルのパス。空なら拡張機能に同梱されたものを使う。"
         }
       }

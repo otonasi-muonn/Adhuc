@@ -11,6 +11,7 @@ interface Report {
   version: number;
   root: string;
   fileCount: number;
+  scope: { mode: "git" | "walk"; truncated?: boolean };
   dirs: { user?: string; project: string };
   observers: ObserverResult[];
 }
@@ -109,7 +110,10 @@ function userObserverDir(): string {
 }
 
 function enginePath(): string {
-  const configured = vscode.workspace.getConfiguration("adhuc").get<string>("enginePath");
+  // Only the user's own settings may name an executable: a value in a cloned
+  // repository's .vscode/settings.json would otherwise run on folder open.
+  // ("scope": "machine" in package.json says the same to VS Code.)
+  const configured = vscode.workspace.getConfiguration("adhuc").inspect<string>("enginePath")?.globalValue;
   if (configured) {
     return configured;
   }
@@ -198,6 +202,20 @@ function publishDiagnostics(report: Report) {
   }
 }
 
+function reportedPaths(report: Report): Set<string> {
+  const paths = new Set<string>();
+  for (const ob of report.observers) {
+    for (const o of ob.observations) {
+      for (const item of (o.items ?? []) as { path?: string }[]) {
+        if (item.path) {
+          paths.add(item.path);
+        }
+      }
+    }
+  }
+  return paths;
+}
+
 function severity(s: Finding["severity"]): vscode.DiagnosticSeverity {
   return s === "error" ? vscode.DiagnosticSeverity.Error : s === "warning" ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Information;
 }
@@ -245,9 +263,11 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
       newObserver();
       break;
     case "openFile": {
-      const root = state.report?.root;
-      const file = root && msg.path ? path.resolve(root, msg.path) : undefined;
-      if (root && file && !path.relative(root, file).startsWith("..")) {
+      // Only paths the engine put in the current report: it has checked they
+      // are files observers may see. The webview is not trusted to decide.
+      const report = state.report;
+      if (report && msg.path && reportedPaths(report).has(msg.path)) {
+        const file = path.join(report.root, msg.path);
         const line = Math.max(0, (msg.line ?? 1) - 1);
         const doc = await vscode.workspace.openTextDocument(file);
         await vscode.window.showTextDocument(doc, {
