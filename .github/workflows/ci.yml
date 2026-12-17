@@ -70,9 +70,34 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a npm test; else npm test; fi
 
+  # The oldest VS Code that package.json says Adhuc supports.
+  extension-min:
+    name: VS Code (oldest supported)
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+        working-directory: extension
+      - run: xvfb-run -a npm test
+        working-directory: extension
+        env:
+          VSCODE_VERSION: min
+
   package:
     name: Package
-    needs: [engine, extension]
+    needs: [engine, extension, extension-min]
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:

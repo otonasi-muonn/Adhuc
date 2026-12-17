@@ -1,6 +1,6 @@
 // Launches VS Code on a throwaway project with this extension loaded and runs
 // suite.ts inside it. Set VSCODE_PATH to use an installed VS Code instead of
-// downloading one.
+// downloading one, or VSCODE_VERSION to pick the version to download.
 import { runTests } from "@vscode/test-electron";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
@@ -22,6 +22,8 @@ async function main() {
 
   await runTests({
     vscodeExecutablePath: process.env.VSCODE_PATH || undefined,
+    // VSCODE_VERSION=min tests the oldest VS Code package.json claims to support.
+    version: process.env.VSCODE_VERSION === "min" ? require("../../package.json").engines.vscode.replace(/^\^/, "") : process.env.VSCODE_VERSION || undefined,
     extensionDevelopmentPath: path.resolve(__dirname, "..", ".."),
     extensionTestsPath: path.resolve(__dirname, "suite"),
     launchArgs: [project, "--disable-extensions", "--disable-workspace-trust", "--skip-welcome", "--user-data-dir", path.join(tmp, "user-data")],
