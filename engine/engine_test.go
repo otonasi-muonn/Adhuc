@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +133,11 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 		{ID: "none", Code: []byte("def observe():\n    pass\n")},
 		{ID: "good", Code: []byte("def observe():\n    print('hi')\n    return {\"kind\": \"metric\", \"value\": len(files())}\n")},
 	}
+	if runtime.GOOS == "windows" {
+		// One sudden 4 GB allocation: only the OS-level cap (Windows only so far)
+		// stops this reliably.
+		obs = append(obs, Observer{ID: "spike", Code: []byte("def observe():\n    return {\"kind\": \"metric\", \"value\": len([0] * (1 << 28))}\n")})
+	}
 	killGrace = 500 * time.Millisecond
 	start := time.Now()
 	results := RunAll(ws, obs, Limits{Timeout: 300 * time.Millisecond, MemoryMB: 64})
@@ -142,6 +148,7 @@ func TestFailuresAreIsolatedAndReported(t *testing.T) {
 		"loop":    "timed out",
 		"stuck":   "timed out",
 		"hog":     "more than 64 MB",
+		"spike":   "more than 64 MB",
 		"crash":   "division by zero",
 		"syntax":  "syntax.star:1", // parse errors point at the line
 		"missing": "def observe()",

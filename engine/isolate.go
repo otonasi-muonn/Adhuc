@@ -94,17 +94,37 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 	ctx, cancel := context.WithTimeout(context.Background(), limits.Timeout+killGrace)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, childCommand)
-	cmd.Stdin = bytes.NewReader(input)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fail("cannot start the observer process: %v", err)
+	}
 	stdout := &cappedBuffer{max: maxChildOutput}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	err = cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return fail("cannot start the observer process: %v", err)
+	}
+	// The child waits for its job on stdin, so it cannot run any observer code
+	// before the cap is in place. The headroom is for the runtime itself; the
+	// watchdog inside the child stops gradual growth at the limit first.
+	mem, err := capMemory(cmd.Process, uint64(limits.MemoryMB+64)<<20)
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return fail("cannot limit the observer's memory: %v", err)
+	}
+	defer mem.close()
+	go func() {
+		stdin.Write(input)
+		stdin.Close()
+	}()
+	err = cmd.Wait()
 
 	var exitErr *exec.ExitError
 	switch {
 	case ctx.Err() != nil:
 		return fail("timed out after %s; the observer was stopped (it was inside a builtin that kept running)", limits.Timeout)
-	case errors.As(err, &exitErr) && exitErr.ExitCode() == exitMemory:
+	case errors.As(err, &exitErr) && (exitErr.ExitCode() == exitMemory || strings.Contains(stderr.String(), "out of memory")):
 		return fail("used more than %d MB of memory; the observer was stopped", limits.MemoryMB)
 	case stdout.overflow:
 		return fail("produced more than %d MB of output", maxChildOutput>>20)
@@ -144,8 +164,9 @@ func child(stdin io.Reader, stdout io.Writer) int {
 }
 
 // limitMemory makes the GC work hard below the limit and exits the process
-// once live heap passes it. Starlark itself refuses single allocations above
-// 1 GiB, so the overshoot before the check sees it is bounded.
+// once the heap passes it, with a clear message. It is a polling check, so a
+// single large allocation can finish before it runs (measured: a 4 GB list
+// got through about half the time); the hard ceiling is capMemory.
 func limitMemory(limit uint64) {
 	if limit == 0 {
 		return
