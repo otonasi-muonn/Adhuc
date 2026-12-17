@@ -123,7 +123,7 @@
   }
 
   function layout(report, L) {
-    const root = buildTree(report.files, ui.focus);
+    const root = buildTree(report.files || [], ui.focus); // an older engine may not send files
     const spokes = [];
     const rings = [];
     let maxDepth = 0;
@@ -687,7 +687,7 @@
       L = lenses.find((x) => x.spatial) || lenses[0];
       ui.lens = L && L.ob.id;
     }
-    if (ui.focus && !report.files.some((f) => f.path.startsWith(ui.focus + "/"))) ui.focus = "";
+    if (ui.focus && !(report.files || []).some((f) => f.path.startsWith(ui.focus + "/"))) ui.focus = "";
 
     const crumbs = h(
       "div",
