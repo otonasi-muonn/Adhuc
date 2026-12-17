@@ -59,6 +59,7 @@ GitHub Actions の標準ランナー（公開リポジトリでは無料）だ�
 
 1. `extension/package.json` の `version` を上げる。
    - Marketplace は `major.minor.patch` だけを受け付ける。VS Code の推奨に従い、**minor が奇数なら Pre-release、偶数なら通常のリリース**として公開する（例：`0.1.x` は Pre-release、`0.2.0` は通常のリリース）。
+   - Pre-release 版しかない間は、Marketplace の「Install」を押すと「リリース版がない」と表示され、そこで「Install Pre-Release」を選ぶ必要がある（CLI では `--pre-release` が必要。VS Code 1.151 で確認）。通常のリリースを出せば、「Install」でそちらが入る。
 2. `CHANGELOG.md` に `## <version>` の節を書く（リリースノートになる。なければ GitHub が自動で作る）。
 3. commit して main に push し、CI が通ったらタグを push する。
 

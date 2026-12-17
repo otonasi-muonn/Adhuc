@@ -40,7 +40,7 @@ AI に実装を任せて機能を足していくうちに、1 つのファイル
 
 1. **インストール**（どちらか）
    - [GitHub Releases](https://github.com/otonasi-muonn/Adhuc/releases) から `adhuc-<バージョン>.vsix` をダウンロードし、VS Code の拡張機能ビューの「…」→「VSIX からのインストール…」で選ぶ（またはターミナルで `code --install-extension adhuc-<バージョン>.vsix`）。
-   - VS Code Marketplace：拡張機能ビューで「Adhuc」を検索する（Pre-release 版として公開）。
+   - VS Code Marketplace：拡張機能ビューで「Adhuc」を検索し、「Install」を押す。いまは Pre-release 版だけを公開しているため、「リリース版がない」と表示されたら「Install Pre-Release」を選ぶ（またはターミナルで `code --install-extension otonasi-muonn.adhuc --pre-release`）。
 2. **フォルダーを開く**。初回は Adhuc のパネルが自動で開きます。次からはステータスバーの「Adhuc」から開けます。
 
 VS Code 1.90 以降で動きます。ほかに入れるものはありません（観測を動かすエンジンは拡張機能に入っています）。
