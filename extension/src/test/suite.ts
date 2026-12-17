@@ -2,19 +2,31 @@
 // way an AI agent would (by writing a file), see it reflected in Adhuc and in
 // the Problems panel, then change the code and see the saved observer reused.
 import * as assert from "assert";
+import { execFileSync } from "child_process";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
+// TODOs are warnings (they go to the Problems panel); the per-file count is
+// plain data and must stay inside Adhuc.
 const TODO_OBSERVER = `title = "TODO"
 
 def observe():
     items = []
+    counts = []
     for path in files("*.ts"):
+        n = 0
         for i, line in enumerate(read(path).splitlines()):
             if "TODO" in line:
-                items.append({"message": line.strip(), "path": path, "line": i + 1, "severity": "warning"})
-    return [{"kind": "metric", "value": len(items)}, {"kind": "findings", "items": items}]
+                items.append({"label": line.strip(), "path": path, "line": i + 1, "severity": "warning"})
+                n += 1
+        counts.append({"label": path, "value": n, "path": path})
+    return [
+        {"kind": "metric", "value": len(items)},
+        {"kind": "items", "items": items},
+        {"kind": "items", "unit": "件", "items": counts},
+    ]
 `;
 
 type Snapshot = {
@@ -60,13 +72,13 @@ export async function run() {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "todo.star"), TODO_OBSERVER);
 
-  // 3. It appears in Adhuc and its findings appear as VS Code problems.
+  // 3. It appears in Adhuc; its warnings, and only those, become VS Code problems.
   const todo = await until("added observer", () => observer("todo"));
   assert.strictEqual(todo.status, "ok", todo.error);
   assert.strictEqual(todo.source, "project");
   assert.strictEqual(todo.observations[0].value, 1);
   const app = vscode.Uri.file(path.join(project, "src", "app.ts"));
-  const diags = await until("diagnostic from findings", () => vscode.languages.getDiagnostics(app).length === 1 && vscode.languages.getDiagnostics(app));
+  const diags = await until("diagnostic from items", () => vscode.languages.getDiagnostics(app).length === 1 && vscode.languages.getDiagnostics(app));
   assert.strictEqual(diags[0].range.start.line, 1);
   assert.strictEqual(diags[0].severity, vscode.DiagnosticSeverity.Warning);
 
@@ -84,4 +96,40 @@ export async function run() {
 
   // 6. The panel opens.
   await vscode.commands.executeCommand("adhuc.open");
+
+  // 7. Setting up AI agents writes the CLI and the skill only once the user
+  //    confirms, from the same engine build, and a skill Adhuc did not write is
+  //    moved aside, never overwritten in place. (The home directory is a
+  //    temporary one; the dialogs are answered by the test.)
+  const home = os.homedir();
+  assert.ok(home.includes("adhuc-it-"), `the test must not touch the real home directory (${home})`);
+  const foreign = path.join(home, ".agents", "skills", "adhuc");
+  fs.mkdirSync(foreign, { recursive: true });
+  fs.writeFileSync(path.join(foreign, "SKILL.md"), "someone else's skill\n");
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  const w = vscode.window as any;
+  const original = { pick: w.showQuickPick, warn: w.showWarningMessage, info: w.showInformationMessage };
+  let confirmation = "";
+  try {
+    w.showQuickPick = async (items: any[]) => items;
+    w.showWarningMessage = async (_m: string, opts: { detail?: string }, ...buttons: string[]) => ((confirmation = opts?.detail ?? ""), buttons[0]);
+    w.showInformationMessage = async () => undefined;
+    await vscode.commands.executeCommand("adhuc.setupAgents");
+  } finally {
+    Object.assign(w, { showQuickPick: original.pick, showWarningMessage: original.warn, showInformationMessage: original.info });
+  }
+  const cli = path.join(process.env.ADHUC_HOME!, "bin", process.platform === "win32" ? "adhuc.exe" : "adhuc");
+  assert.match(confirmation, /SKILL\.md/, "the user is shown what will be written");
+  assert.ok(fs.existsSync(cli), "the CLI is installed where the skill points");
+  const skill = fs.readFileSync(path.join(home, ".claude", "skills", "adhuc", "SKILL.md"), "utf8");
+  assert.ok(skill.includes(cli.replace(/\\/g, "/")), "the skill calls the installed CLI");
+  const versions = JSON.parse(execFileSync(cli, ["version"], { encoding: "utf8" }));
+  assert.ok(skill.includes(`adhuc-skill-version: "${versions.skill}"`), "skill and CLI come from the same build");
+  assert.ok(!fs.readFileSync(path.join(foreign, "SKILL.md"), "utf8").includes("someone else's"), "the foreign skill was replaced");
+  const backups = fs.readdirSync(path.join(process.env.ADHUC_HOME!, "backup"));
+  assert.ok(
+    backups.some((b) => fs.readFileSync(path.join(process.env.ADHUC_HOME!, "backup", b, "SKILL.md"), "utf8").includes("someone else's")),
+    "the foreign skill was kept in the backup",
+  );
 }
+

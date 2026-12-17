@@ -40,6 +40,11 @@
         "command": "adhuc.newObserver",
         "title": "New Observer",
         "category": "Adhuc"
+      },
+      {
+        "command": "adhuc.setupAgents",
+        "title": "Set Up for AI Agents",
+        "category": "Adhuc"
       }
     ],
     "configuration": {

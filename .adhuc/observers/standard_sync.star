@@ -5,7 +5,7 @@ PLACES = [
     # (場所, ファイル, kind を取り出す正規表現)
     ("Engine", "engine/standard.go", r'(?m)^\s*"(\w+)":\s*\{"kind"'),
     ("GUIDE", "engine/GUIDE.md", r"(?m)^### (\w+) — "),
-    ("Webview", "extension/media/main.js", r'(?m)^\s*case "(\w+)":'),
+    ("Webview", "extension/media/main.js", r'kind === "(\w+)"'),
 ]
 
 def observe():

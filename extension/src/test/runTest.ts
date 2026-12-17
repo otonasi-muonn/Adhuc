@@ -25,7 +25,7 @@ async function main() {
     extensionDevelopmentPath: path.resolve(__dirname, "..", ".."),
     extensionTestsPath: path.resolve(__dirname, "suite"),
     launchArgs: [project, "--disable-extensions", "--disable-workspace-trust", "--skip-welcome", "--user-data-dir", path.join(tmp, "user-data")],
-    extensionTestsEnv: { ADHUC_HOME: path.join(tmp, "home"), ADHUC_TEST_PROJECT: project },
+    extensionTestsEnv: { ADHUC_HOME: path.join(tmp, "home"), ADHUC_TEST_PROJECT: project, USERPROFILE: path.join(tmp, "userhome"), HOME: path.join(tmp, "userhome") },
   });
 }
 

@@ -1,0 +1,7 @@
+src/**
+out/test/**
+node_modules/**
+.vscode-test/**
+scripts/**
+tsconfig.json
+*.vsix

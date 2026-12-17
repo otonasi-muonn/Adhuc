@@ -5,13 +5,15 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 
-// Shapes produced by `adhuc run` (observation standard v0). The extension only
-// knows kinds, never individual observers.
+// Shapes produced by `adhuc run` (observation standard v1). The extension only
+// knows shapes, never individual observers.
 interface Report {
   version: number;
+  engine: string;
   root: string;
   fileCount: number;
   scope: { mode: "git" | "walk"; truncated?: boolean };
+  files: { path: string; size: number }[];
   dirs: { user?: string; project: string };
   observers: ObserverResult[];
 }
@@ -21,18 +23,21 @@ interface ObserverResult {
   source: "builtin" | "user" | "project";
   path?: string;
   title: string;
-  status: "ok" | "error";
+  status: "ok" | "skipped" | "error";
+  error?: string;
   observations: Observation[];
+  held?: boolean;
 }
 
-interface Finding {
-  message: string;
+interface Item {
+  label: string;
+  value?: number;
   path?: string;
   line?: number;
-  severity: "info" | "warning" | "error";
+  severity?: "info" | "warning" | "error";
 }
 
-type Observation = { kind: string; items?: unknown[] };
+type Observation = { kind: string; label?: string; items?: Item[] };
 
 interface ViewState {
   type: "state";
@@ -52,6 +57,12 @@ let state: ViewState = { type: "state", running: false, generation: 0 };
 let running = false;
 let rerun = false;
 let timer: NodeJS.Timeout | undefined;
+
+// Observers that went over the time or memory limit are not run again on
+// every change until their file changes (or the user asks): one runaway
+// observer must not take a CPU on each save.
+const held = new Map<string, { key: string; result: ObserverResult }>();
+const LIMIT_HIT = /timed out after|used more than \d+ MB/;
 
 export function activate(ctx: vscode.ExtensionContext) {
   context = ctx;
@@ -75,9 +86,7 @@ export function activate(ctx: vscode.ExtensionContext) {
 
   const userDir = userObserverDir();
   fs.mkdirSync(userDir, { recursive: true });
-  const userWatcher = vscode.workspace.createFileSystemWatcher(
-    new vscode.RelativePattern(vscode.Uri.file(userDir), "*.star"),
-  );
+  const userWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(userDir), "*.star"));
   userWatcher.onDidChange(scheduleRefresh);
   userWatcher.onDidCreate(scheduleRefresh);
   userWatcher.onDidDelete(scheduleRefresh);
@@ -89,11 +98,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     userWatcher,
     vscode.workspace.onDidSaveTextDocument(() => scheduleRefresh()),
     vscode.commands.registerCommand("adhuc.open", openPanel),
-    vscode.commands.registerCommand("adhuc.refresh", refresh),
+    vscode.commands.registerCommand("adhuc.refresh", () => refresh(true)),
     vscode.commands.registerCommand("adhuc.newObserver", newObserver),
+    vscode.commands.registerCommand("adhuc.setupAgents", () => setupAgents(false)),
   );
 
-  refresh();
+  refresh(false);
+  offerAgentUpdate();
   // Read-only view of the current state, used by the integration test.
   return { snapshot: (): ViewState => state };
 }
@@ -104,10 +115,16 @@ function workspaceRoot(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 }
 
-// Same convention as the engine: $ADHUC_HOME/observers or ~/.adhuc/observers.
-function userObserverDir(): string {
-  return path.join(process.env.ADHUC_HOME || path.join(os.homedir(), ".adhuc"), "observers");
+// Same convention as the engine: $ADHUC_HOME or ~/.adhuc.
+function adhucHome(): string {
+  return process.env.ADHUC_HOME || path.join(os.homedir(), ".adhuc");
 }
+
+function userObserverDir(): string {
+  return path.join(adhucHome(), "observers");
+}
+
+const EXE = process.platform === "win32" ? "adhuc.exe" : "adhuc";
 
 function enginePath(): string {
   // Only the user's own settings may name an executable: a value in a cloned
@@ -117,12 +134,12 @@ function enginePath(): string {
   if (configured) {
     return configured;
   }
-  return path.join(context.extensionPath, "bin", process.platform === "win32" ? "adhuc.exe" : "adhuc");
+  return path.join(context.extensionPath, "bin", EXE);
 }
 
-function engine(args: string[]): Promise<string> {
+function engine(args: string[], exe = enginePath()): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(enginePath(), args, { maxBuffer: 256 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+    execFile(exe, args, { maxBuffer: 256 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(stderr.trim() || err.message));
       } else {
@@ -136,11 +153,23 @@ function scheduleRefresh() {
   if (timer) {
     clearTimeout(timer);
   }
-  timer = setTimeout(refresh, REFRESH_DELAY_MS);
+  timer = setTimeout(() => refresh(false), REFRESH_DELAY_MS);
+}
+
+function holdKey(ob: ObserverResult): string {
+  if (!ob.path) {
+    return `builtin:${enginePath()}`;
+  }
+  try {
+    const st = fs.statSync(ob.path);
+    return `${ob.path}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return `${ob.path}:gone`;
+  }
 }
 
 // One run at a time; changes during a run cause exactly one more run.
-async function refresh() {
+async function refresh(manual: boolean) {
   const root = workspaceRoot();
   if (!root) {
     return;
@@ -150,9 +179,31 @@ async function refresh() {
     return;
   }
   running = true;
+  if (manual) {
+    held.clear();
+  }
+  for (const [id, h] of held) {
+    if (holdKey(h.result) !== h.key) {
+      held.delete(id);
+    }
+  }
   setState({ ...state, running: true });
   try {
-    const report = JSON.parse(await engine(["run", "--root", root])) as Report;
+    const args = ["run", "--root", root];
+    if (held.size) {
+      args.push("--except", [...held.keys()].join(","));
+    }
+    const report = JSON.parse(await engine(args)) as Report;
+    for (const ob of report.observers) {
+      if (ob.status === "error" && LIMIT_HIT.test(ob.error ?? "")) {
+        held.set(ob.id, { key: holdKey(ob), result: ob });
+      }
+    }
+    for (const h of held.values()) {
+      if (!report.observers.some((o) => o.id === h.result.id)) {
+        report.observers.push({ ...h.result, held: true });
+      }
+    }
     publishDiagnostics(report);
     setState({ type: "state", running: false, report, generation: state.generation + 1 });
   } catch (e) {
@@ -175,23 +226,25 @@ function setState(next: ViewState) {
   panel?.webview.postMessage(state);
 }
 
-// Findings with a path become ordinary VS Code problems: the observer author
-// gets editor integration without writing any.
+// Items an observer marks warning or error become ordinary VS Code problems:
+// the observer author gets editor integration without writing any. Plain data
+// and "info" stay in Adhuc, so many observers do not flood the Problems panel.
 function publishDiagnostics(report: Report) {
   const byFile = new Map<string, vscode.Diagnostic[]>();
   for (const ob of report.observers) {
+    if (ob.held) {
+      continue;
+    }
     for (const o of ob.observations) {
-      if (o.kind !== "findings") {
-        continue;
-      }
-      for (const f of o.items as Finding[]) {
-        if (!f.path) {
+      for (const it of o.kind === "items" ? (o.items ?? []) : []) {
+        if (!it.path || (it.severity !== "warning" && it.severity !== "error")) {
           continue;
         }
-        const line = (f.line ?? 1) - 1;
-        const d = new vscode.Diagnostic(new vscode.Range(line, 0, line, Number.MAX_SAFE_INTEGER), f.message, severity(f.severity));
+        const line = (it.line ?? 1) - 1;
+        const sev = it.severity === "error" ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning;
+        const d = new vscode.Diagnostic(new vscode.Range(line, 0, line, Number.MAX_SAFE_INTEGER), it.label, sev);
         d.source = `Adhuc: ${ob.title}`;
-        const file = path.join(report.root, f.path);
+        const file = path.join(report.root, it.path);
         byFile.set(file, [...(byFile.get(file) ?? []), d]);
       }
     }
@@ -202,11 +255,13 @@ function publishDiagnostics(report: Report) {
   }
 }
 
+// Paths the engine put in the current report: it has checked that they are
+// files observers may see. The webview is not trusted to decide.
 function reportedPaths(report: Report): Set<string> {
-  const paths = new Set<string>();
+  const paths = new Set(report.files.map((f) => f.path));
   for (const ob of report.observers) {
     for (const o of ob.observations) {
-      for (const item of (o.items ?? []) as { path?: string }[]) {
+      for (const item of o.items ?? []) {
         if (item.path) {
           paths.add(item.path);
         }
@@ -214,10 +269,6 @@ function reportedPaths(report: Report): Set<string> {
     }
   }
   return paths;
-}
-
-function severity(s: Finding["severity"]): vscode.DiagnosticSeverity {
-  return s === "error" ? vscode.DiagnosticSeverity.Error : s === "warning" ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Information;
 }
 
 function openPanel() {
@@ -257,14 +308,12 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
       panel?.webview.postMessage(state);
       break;
     case "refresh":
-      refresh();
+      refresh(true);
       break;
     case "newObserver":
       newObserver();
       break;
     case "openFile": {
-      // Only paths the engine put in the current report: it has checked they
-      // are files observers may see. The webview is not trusted to decide.
       const report = state.report;
       if (report && msg.path && reportedPaths(report).has(msg.path)) {
         const file = path.join(report.root, msg.path);
@@ -288,58 +337,254 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
   }
 }
 
+// ---- adding an observer from Adhuc ------------------------------------------
+//
+// Adhuc has no AI of its own. "+" turns what the user wants to see into a
+// placeholder observer (it appears on the shelf at once, as "not applicable
+// yet") and a request on the clipboard for whatever agent the user works with.
+// Agents can equally add observers straight from a conversation (see the skill).
+
 async function newObserver() {
   const root = workspaceRoot();
   if (!root) {
     vscode.window.showWarningMessage("Adhuc: フォルダを開いてください。");
     return;
   }
+  const wish = await vscode.window.showInputBox({
+    title: "Adhuc: 何を見たいですか",
+    placeHolder: "例：各ファイルの TODO の数 / API のエンドポイント一覧 / 100 行を超える React コンポーネント",
+    validateInput: (v) => (v.trim() ? undefined : "見たいことを書いてください"),
+  });
+  if (!wish) {
+    return;
+  }
   const scope = await vscode.window.showQuickPick(
     [
-      { label: "このプロジェクト", description: ".adhuc/observers", dir: path.join(root, ".adhuc", "observers") },
+      { label: "このプロジェクト", description: ".adhuc/observers（リポジトリと一緒に共有）", dir: path.join(root, ".adhuc", "observers") },
       { label: "すべてのプロジェクト", description: userObserverDir(), dir: userObserverDir() },
     ],
-    { title: "Adhuc: 観測方法をどこに追加しますか" },
+    { title: "Adhuc: どこで使いますか" },
   );
   if (!scope) {
     return;
   }
   const id = await vscode.window.showInputBox({
-    title: "Adhuc: 観測方法の名前（ファイル名）",
-    placeHolder: "todo_comments",
+    title: "Adhuc: 観測の名前（ファイル名）",
+    value: suggestId(wish, scope.dir),
     validateInput: (v) =>
-      !v || /[\\/:*?"<>|]/.test(v) || v.startsWith(".")
+      !v || /[\\/:*?"<>|\s]/.test(v) || v.startsWith(".")
         ? "ファイル名に使えない文字が含まれています"
         : fs.existsSync(path.join(scope.dir, `${v}.star`))
-          ? "同じ名前の観測方法があります"
+          ? "同じ名前の観測があります"
           : undefined,
   });
   if (!id) {
     return;
   }
   fs.mkdirSync(scope.dir, { recursive: true });
-  const guidePath = path.join(scope.dir, "README.md");
-  if (!fs.existsSync(guidePath)) {
-    try {
-      fs.writeFileSync(guidePath, await engine(["guide"]));
-    } catch {
-      // The guide is a convenience; the observer still works without it.
-    }
-  }
   const file = path.join(scope.dir, `${id}.star`);
-  fs.writeFileSync(file, template(id));
-  await vscode.window.showTextDocument(vscode.Uri.file(file), { viewColumn: vscode.ViewColumn.One });
+  fs.writeFileSync(file, placeholder(wish));
+
+  const request = [
+    "Adhuc で次のことを見られるようにしてください（adhuc スキルを使ってください）。",
+    "",
+    `見たいこと：${wish}`,
+    `観測プログラム：${file}（作成待ちの雛形を書き換えてください）`,
+    `プロジェクト：${root}`,
+  ].join("\n");
+  await vscode.env.clipboard.writeText(request);
+  const installed = agentTargets().some((t) => t.state === "installed" || t.state === "outdated");
+  const actions = installed ? ["雛形を開く"] : ["AI エージェントの設定", "雛形を開く"];
+  const choice = await vscode.window.showInformationMessage(
+    "Adhuc: 依頼文をクリップボードにコピーしました。普段使っている AI エージェントに貼り付けてください。観測が書かれると、棚に自動で現れます。",
+    ...actions,
+  );
+  if (choice === "雛形を開く") {
+    await vscode.window.showTextDocument(vscode.Uri.file(file), { viewColumn: vscode.ViewColumn.One });
+  } else if (choice === "AI エージェントの設定") {
+    await setupAgents(false);
+  }
 }
 
-function template(id: string): string {
-  return `# Adhuc 観測プログラム。書き方は同じフォルダの README.md（または \`adhuc guide\`）
-# 使える関数: files(*patterns) / read(path) / re.findall・search・sub / json.decode・encode / print
-# 返す値: {"kind": "metric" | "bars" | "table" | "findings", ...} またはそのリスト
+function suggestId(wish: string, dir: string): string {
+  const words = wish.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const base = words.slice(0, 3).join("_") || "observer";
+  let id = base;
+  for (let i = 2; fs.existsSync(path.join(dir, `${id}.star`)); i++) {
+    id = `${base}_${i}`;
+  }
+  return id;
+}
 
-title = "${id}"
-description = ""
+function placeholder(wish: string): string {
+  const title = wish.length > 24 ? wish.slice(0, 24) + "…" : wish;
+  return `# Adhuc: 作成待ちの観測です。AI エージェントがこのファイルを書き換えると表示されます。
+# 書き方: adhuc guide（または Adhuc の「AI エージェントの設定」で入るスキル）
+title = ${JSON.stringify(title)}
+description = ${JSON.stringify("作成待ち：" + wish)}
 
 def observe():
-    return {"kind": "metric", "label": "ファイル数", "value": len(files())}
+    return skip("作成待ち：AI エージェントにこの観測を書いてもらってください")
 `;
+}
+
+// ---- setting up AI agents ---------------------------------------------------
+//
+// The skill and the CLI it calls come from the same engine binary (`adhuc
+// skill`), and are installed together, so they cannot drift apart. Nothing is
+// written without the user confirming it, and a skill Adhuc did not write (or
+// one the user changed) is never overwritten silently.
+
+interface AgentTarget {
+  label: string;
+  home: string; // the agent's own directory; its absence means "not installed here"
+  dir: string; // the skill directory Adhuc would write
+  state: "absent" | "installed" | "outdated" | "modified" | "foreign";
+  version?: number;
+}
+
+const MARKER = ".adhuc-skill.json";
+
+function cliPath(): string {
+  return path.join(adhucHome(), "bin", EXE);
+}
+
+function agentTargets(bundledSkill?: number): AgentTarget[] {
+  const targets = [
+    { label: "Claude Code", home: path.join(os.homedir(), ".claude"), dir: path.join(os.homedir(), ".claude", "skills", "adhuc") },
+    { label: "Codex など（~/.agents/skills を読むエージェント）", home: path.join(os.homedir(), ".agents"), dir: path.join(os.homedir(), ".agents", "skills", "adhuc") },
+  ];
+  return targets.map((t) => {
+    const skill = path.join(t.dir, "SKILL.md");
+    if (!fs.existsSync(t.dir)) {
+      return { ...t, state: "absent" as const };
+    }
+    try {
+      const marker = JSON.parse(fs.readFileSync(path.join(t.dir, MARKER), "utf8")) as { skill: number; sha256: string };
+      if (sha256(fs.readFileSync(skill)) !== marker.sha256) {
+        return { ...t, state: "modified" as const, version: marker.skill };
+      }
+      return { ...t, state: bundledSkill && marker.skill < bundledSkill ? ("outdated" as const) : ("installed" as const), version: marker.skill };
+    } catch {
+      return { ...t, state: "foreign" as const };
+    }
+  });
+}
+
+function sha256(data: Buffer | string): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+async function versions(exe?: string): Promise<{ engine: string; skill: number } | undefined> {
+  try {
+    return JSON.parse(await engine(["version"], exe));
+  } catch {
+    return undefined;
+  }
+}
+
+async function setupAgents(updateOnly: boolean) {
+  const bundled = await versions();
+  if (!bundled) {
+    vscode.window.showErrorMessage("Adhuc: エンジンを起動できませんでした。");
+    return;
+  }
+  const targets = agentTargets(bundled.skill);
+  const describe = (t: AgentTarget) =>
+    ({
+      absent: fs.existsSync(t.home) ? "未導入" : `未導入（${t.home} が見つかりません）`,
+      installed: `導入済み（v${t.version}）`,
+      outdated: `更新あり（v${t.version} → v${bundled.skill}）`,
+      modified: "導入後に変更されています（上書きする場合は元を保存します）",
+      foreign: "Adhuc が入れたものではない adhuc スキルがあります（上書きする場合は元を保存します）",
+    })[t.state];
+  // When only the CLI is behind, there is nothing to choose: confirm and update it.
+  const onlyCli = updateOnly && !targets.some((t) => t.state === "outdated");
+  const picked = onlyCli ? [] : await vscode.window.showQuickPick(
+    targets.map((t) => ({
+      label: t.label,
+      description: describe(t),
+      detail: t.dir,
+      picked: updateOnly ? t.state === "outdated" : t.state === "outdated" || (t.state === "absent" && fs.existsSync(t.home)),
+      target: t,
+    })),
+    {
+      title: "Adhuc: どの AI エージェントに Adhuc の使い方（スキル）を入れますか",
+      placeHolder: "スキルを入れると、普段の会話から「〜を Adhuc で見たい」と頼むだけで観測を追加できます",
+      canPickMany: true,
+    },
+  );
+  if (!picked || (picked.length === 0 && !onlyCli)) {
+    return;
+  }
+  const cli = cliPath();
+  const lines = [`CLI: ${cli}（v${bundled.engine}。スキルから呼ばれます）`, ...picked.map((p) => `スキル: ${path.join(p.target.dir, "SKILL.md")}`)];
+  const risky = picked.filter((p) => p.target.state === "modified" || p.target.state === "foreign");
+  if (risky.length) {
+    lines.push("", `既存のものは ${path.join(adhucHome(), "backup")} に移してから書き込みます：`, ...risky.map((p) => `- ${p.target.dir}`));
+  }
+  const ok = await vscode.window.showWarningMessage("Adhuc: 次のファイルを書き込みます。", { modal: true, detail: lines.join("\n") }, "書き込む");
+  if (ok !== "書き込む") {
+    return;
+  }
+  try {
+    installCli(cli);
+    const skill = await engine(["skill", "--cli", cli], cli);
+    for (const p of picked) {
+      writeSkill(p.target, skill, bundled.skill);
+    }
+    vscode.window.showInformationMessage(`Adhuc: ${picked.length ? picked.map((p) => p.label.split("（")[0]).join("、") + " に設定しました。会話で「〜を Adhuc で見たい」と頼めます。" : "CLI を更新しました。"}`);
+  } catch (e) {
+    vscode.window.showErrorMessage(`Adhuc: 設定に失敗しました：${(e as Error).message}`);
+  }
+}
+
+function installCli(dest: string) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const src = path.join(context.extensionPath, "bin", EXE);
+  const tmp = `${dest}.new`;
+  fs.copyFileSync(src, tmp);
+  if (fs.existsSync(dest)) {
+    // A running executable cannot be replaced on Windows, but it can be renamed.
+    const old = `${dest}.old`;
+    fs.rmSync(old, { force: true });
+    fs.renameSync(dest, old);
+  }
+  fs.renameSync(tmp, dest);
+  fs.chmodSync(dest, 0o755);
+}
+
+function writeSkill(t: AgentTarget, skill: string, version: number) {
+  if (t.state === "modified" || t.state === "foreign") {
+    const backup = path.join(adhucHome(), "backup", `${path.basename(path.dirname(path.dirname(t.dir)))}-skill-${Date.now()}`);
+    fs.mkdirSync(path.dirname(backup), { recursive: true });
+    fs.renameSync(t.dir, backup);
+  }
+  fs.mkdirSync(t.dir, { recursive: true });
+  fs.writeFileSync(path.join(t.dir, "SKILL.md"), skill);
+  fs.writeFileSync(path.join(t.dir, MARKER), JSON.stringify({ skill: version, sha256: sha256(skill), note: "Written by the Adhuc VS Code extension. Edit freely; Adhuc will ask before replacing a changed SKILL.md." }, null, 2));
+}
+
+// After Adhuc itself is updated, the installed CLI and skill may be older.
+// Only offer; never update without the user's confirmation.
+async function offerAgentUpdate() {
+  if (!fs.existsSync(cliPath())) {
+    return;
+  }
+  const [bundled, installed] = await Promise.all([versions(), versions(cliPath())]);
+  if (!bundled) {
+    return;
+  }
+  const outdatedSkill = agentTargets(bundled.skill).some((t) => t.state === "outdated");
+  if (!outdatedSkill && installed?.engine === bundled.engine) {
+    return;
+  }
+  const choice = await vscode.window.showInformationMessage(
+    `Adhuc: AI エージェント用の Adhuc（CLI${outdatedSkill ? " とスキル" : ""}）を v${bundled.engine} に更新できます。`,
+    "更新する",
+    "後で",
+  );
+  if (choice === "更新する") {
+    await setupAgents(true);
+  }
 }
