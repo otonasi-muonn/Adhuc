@@ -82,5 +82,8 @@ if (process.argv.includes("--all")) {
   }
   writeNotices(built);
 } else {
+  // The extension prefers bin/<platform>-<arch>/ when it exists; engines left
+  // there by an earlier packaging would shadow this build.
+  for (const [target] of TARGETS) fs.rmSync(path.join(bin, target), { recursive: true, force: true });
   build(path.join(bin, process.platform === "win32" ? "adhuc.exe" : "adhuc"), {});
 }

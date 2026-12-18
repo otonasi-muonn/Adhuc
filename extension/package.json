@@ -103,7 +103,8 @@
     "compile": "tsc -p .",
     "build": "npm run build:engine && npm run compile",
     "watch": "tsc -watch -p .",
-    "test": "npm run build && node out/test/runTest.js",
+    "test": "npm run build && npm run test:model && node out/test/runTest.js",
+    "test:model": "node --test test/model.test.js",
     "package": "node scripts/package.js"
   },
   "devDependencies": {

@@ -27,7 +27,8 @@ const ALLOWED = [
   /^LICENSE$/,
   /^THIRD_PARTY_NOTICES\.txt$/,
   /^images\/icon\.png$/,
-  /^media\/main\.(js|css)$/,
+  /^media\/(main|model|sim|map)\.js$/,
+  /^media\/main\.css$/,
   /^out\/extension\.js$/,
   /^bin\/(win32|darwin|linux)-(x64|arm64)\/adhuc(\.exe)?$/,
 ];

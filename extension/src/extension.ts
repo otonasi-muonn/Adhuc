@@ -17,6 +17,7 @@ interface Report {
   dirs: { user?: string; project: string };
   observers: ObserverResult[];
   pending?: { id: string; path: string }[]; // the project's own observers, found but not run
+  syntax?: unknown; // the structure index; read by the webview only
 }
 
 interface ObserverResult {
@@ -47,6 +48,16 @@ interface ViewState {
   report?: Report;
   error?: string;
   project?: { permission: Permission | "undecided"; trusted: boolean };
+  views: View[];
+  viewsError?: string;
+}
+
+// A saved way of looking: the places a feature occurs, compared. Views are
+// plain data in <project>/.adhuc/views.json, so they travel with the
+// repository like observers do, and an AI agent can write them too.
+interface View {
+  title: string;
+  compare: string; // a feature id of the webview's model ("call:ctx.beginPath", "o:<observer>/<list>#<key>")
 }
 
 const REFRESH_DELAY_MS = 800;
@@ -55,7 +66,7 @@ let context: vscode.ExtensionContext;
 let panel: vscode.WebviewPanel | undefined;
 let statusItem: vscode.StatusBarItem;
 let diagnostics: vscode.DiagnosticCollection;
-let state: ViewState = { type: "state", running: false, generation: 0 };
+let state: ViewState = { type: "state", running: false, generation: 0, views: [] };
 let running = false;
 let rerun = false;
 let timer: NodeJS.Timeout | undefined;
@@ -182,7 +193,9 @@ export function activate(ctx: vscode.ExtensionContext) {
   // also sees files written by AI agents outside the editor.
   const workspaceWatcher = vscode.workspace.createFileSystemWatcher("**/*");
   const onChange = (uri: vscode.Uri) => {
-    if (!/[\\/](\.git|node_modules)[\\/]/.test(uri.fsPath)) {
+    if (/[\\/]\.adhuc[\\/]views\.json$/.test(uri.fsPath)) {
+      reloadViews(); // a saved view is data: no need to observe again
+    } else if (!/[\\/](\.git|node_modules)[\\/]/.test(uri.fsPath)) {
       scheduleRefresh();
     }
   };
@@ -201,10 +214,16 @@ export function activate(ctx: vscode.ExtensionContext) {
   // often into a .adhuc/observers folder that did not exist when watching
   // began, and file watchers do not report changes in such folders everywhere
   // (in CI on Linux, a new .adhuc/observers/x.star caused no event at all).
+  // Saved views live in .adhuc too, and are checked the same way.
   observerSignature = observerFiles();
+  let viewsSignature = viewsStamp();
   const poll = setInterval(() => {
     if (observerFiles() !== observerSignature) {
       scheduleRefresh();
+    }
+    if (viewsStamp() !== viewsSignature) {
+      viewsSignature = viewsStamp();
+      reloadViews();
     }
   }, OBSERVER_POLL_MS);
   ctx.subscriptions.push({ dispose: () => clearInterval(poll) });
@@ -231,8 +250,9 @@ export function activate(ctx: vscode.ExtensionContext) {
     ctx.globalState.update("adhuc.welcomed", true);
     openPanel();
   }
-  // Read-only view of the current state, used by the integration test.
-  return { snapshot: (): ViewState => state };
+  // For the integration test: the current state, and the way in for what
+  // the webview sends.
+  return { snapshot: (): ViewState => state, receive: onMessage };
 }
 
 export function deactivate() {}
@@ -283,8 +303,8 @@ function bundledEngine(): string {
 
 function engine(args: string[], exe = enginePath()): Promise<string> {
   return new Promise((resolve, reject) => {
-    // The engine bounds its report (32 MB of results plus the file list).
-    execFile(exe, args, { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+    // The engine bounds its report (32 MB of results, 64 MB of structure, and the file list).
+    execFile(exe, args, { maxBuffer: 160 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(stderr.trim() || err.message));
       } else {
@@ -335,7 +355,7 @@ async function refresh(manual: boolean) {
   }
   setState({ ...state, running: true });
   try {
-    const args = ["run", "--root", root, "--files"];
+    const args = ["run", "--root", root, "--files", "--syntax"];
     const allowed = projectAllowed(root);
     if (allowed) {
       args.push("--project");
@@ -356,12 +376,15 @@ async function refresh(manual: boolean) {
     }
     publishDiagnostics(report);
     const decided = permission(root);
+    const views = readViews(root);
     setState({
       type: "state",
       running: false,
       report,
       generation: state.generation + 1,
       project: { permission: decided ?? "undecided", trusted: vscode.workspace.isTrusted },
+      views: views.views,
+      viewsError: views.error,
     });
     if (report.pending?.length && !decided && vscode.workspace.isTrusted && !askedThisSession) {
       askPermission(report.pending);
@@ -455,6 +478,9 @@ function openPanel() {
 </head>
 <body>
 <div id="app"></div>
+<script nonce="${nonce}" src="${asset("model.js")}"></script>
+<script nonce="${nonce}" src="${asset("sim.js")}"></script>
+<script nonce="${nonce}" src="${asset("map.js")}"></script>
 <script nonce="${nonce}" src="${asset("main.js")}"></script>
 </body>
 </html>`;
@@ -462,7 +488,7 @@ function openPanel() {
   panel.onDidDispose(() => (panel = undefined));
 }
 
-async function onMessage(msg: { type: string; path?: string; line?: number }) {
+async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string }) {
   switch (msg.type) {
     case "ready":
       panel?.webview.postMessage(state);
@@ -495,6 +521,28 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
       }
       break;
     }
+    case "saveView":
+    case "removeView": {
+      const root = workspaceRoot();
+      if (!root || typeof msg.compare !== "string") {
+        break;
+      }
+      try {
+        const current = readViews(root);
+        if (current.error) {
+          throw new Error(current.error);
+        }
+        const views = current.views.filter((v) => v.compare !== msg.compare);
+        if (msg.type === "saveView") {
+          views.push({ title: String(msg.title ?? msg.compare).slice(0, MAX_VIEW_TEXT), compare: msg.compare.slice(0, MAX_VIEW_TEXT) });
+        }
+        writeViews(root, views);
+        reloadViews();
+      } catch (e) {
+        vscode.window.showErrorMessage(`Adhuc: 見方を保存できませんでした：${(e as Error).message}`);
+      }
+      break;
+    }
     case "openObserver": {
       // Only files the engine itself reported as observers may be opened.
       const known = [...(state.report?.observers ?? []), ...(state.report?.pending ?? [])].some((o) => o.path && o.path === msg.path);
@@ -504,6 +552,78 @@ async function onMessage(msg: { type: string; path?: string; line?: number }) {
       break;
     }
   }
+}
+
+// ---- saved views ---------------------------------------------------------------
+//
+// .adhuc/views.json comes with the repository, so it is read as untrusted
+// data: a small regular file inside the project, a list of short strings.
+// The webview shows them with textContent only.
+
+const MAX_VIEWS = 100;
+const MAX_VIEW_TEXT = 300;
+const MAX_VIEWS_BYTES = 64 * 1024;
+
+function viewsFile(root: string): string {
+  return path.join(root, ".adhuc", "views.json");
+}
+
+function viewsStamp(): string {
+  const root = workspaceRoot();
+  const st = root ? fs.lstatSync(viewsFile(root), { throwIfNoEntry: false }) : undefined;
+  return st ? `${st.mtimeMs}:${st.size}` : "-";
+}
+
+function readViews(root: string): { views: View[]; error?: string } {
+  const file = viewsFile(root);
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!st) {
+    return { views: [] };
+  }
+  try {
+    if (!st.isFile()) {
+      throw new Error("通常のファイルではありません");
+    }
+    if (st.size > MAX_VIEWS_BYTES) {
+      throw new Error(`${MAX_VIEWS_BYTES / 1024} KB を超えています`);
+    }
+    const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(path.dirname(file)));
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error("プロジェクトの外を指しています");
+    }
+    const data = JSON.parse(fs.readFileSync(file, "utf8")) as { views?: unknown };
+    if (!data || !Array.isArray(data.views)) {
+      throw new Error('{"views": [...]} の形ではありません');
+    }
+    const views: View[] = [];
+    for (const v of data.views.slice(0, MAX_VIEWS)) {
+      if (v && typeof v.title === "string" && typeof v.compare === "string" && v.compare) {
+        views.push({ title: v.title.slice(0, MAX_VIEW_TEXT), compare: v.compare.slice(0, MAX_VIEW_TEXT) });
+      }
+    }
+    return { views };
+  } catch (e) {
+    return { views: [], error: `.adhuc/views.json を読めませんでした：${(e as Error).message}` };
+  }
+}
+
+function writeViews(root: string, views: View[]) {
+  const dir = observerDirForWriting(path.join(root, ".adhuc"), root);
+  const file = path.join(dir, "views.json");
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (st && !st.isFile()) {
+    throw new Error(`${file} は通常のファイルではないため、書き込みません`);
+  }
+  fs.writeFileSync(file, JSON.stringify({ views }, null, 2) + "\n");
+}
+
+function reloadViews() {
+  const root = workspaceRoot();
+  if (!root) {
+    return;
+  }
+  const v = readViews(root);
+  setState({ ...state, views: v.views, viewsError: v.error });
 }
 
 // ---- adding an observer from Adhuc ------------------------------------------

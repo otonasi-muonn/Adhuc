@@ -12,6 +12,7 @@ async function main() {
   const project = path.join(tmp, "project");
   fs.mkdirSync(path.join(project, "src"), { recursive: true });
   fs.writeFileSync(path.join(project, "src", "app.ts"), "export const a = 1;\n// TODO: split this file\n");
+  fs.writeFileSync(path.join(project, "src", "greet.ts"), "export function greet(name: string) {\n  console.log(name);\n}\n");
   fs.writeFileSync(path.join(project, "package.json"), JSON.stringify({ dependencies: { react: "^18.0.0" } }));
   // A cloned repository must not be able to choose the executable Adhuc runs.
   // If this setting were honoured the engine would fail to start and the

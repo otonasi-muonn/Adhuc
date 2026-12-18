@@ -36,7 +36,10 @@ type Snapshot = {
   report?: {
     observers: { id: string; source: string; status: string; error?: string; reason?: string; observations: any[] }[];
     pending?: { id: string; path: string }[];
+    syntax?: { status: string; error?: string; files: { path: string; functions: { name: string }[]; statements: unknown[] }[] };
   };
+  views: { title: string; compare: string }[];
+  viewsError?: string;
 };
 
 // What the extension was doing, for the message when a wait times out.
@@ -63,7 +66,7 @@ export async function run() {
   const project = process.env.ADHUC_TEST_PROJECT!;
   const ext = vscode.extensions.getExtension("otonasi-muonn.adhuc")!;
   log("activating");
-  const api: { snapshot(): Snapshot } = await ext.activate();
+  const api: { snapshot(): Snapshot; receive(msg: unknown): Promise<void> } = await ext.activate();
   describe = () => {
     const s = api.snapshot();
     return JSON.stringify({
@@ -83,9 +86,16 @@ export async function run() {
   // 1. The built-in observers see the real project.
   const loc = await until("built-in loc observer", () => observer("loc"));
   assert.strictEqual(loc.status, "ok", loc.error);
-  assert.strictEqual(loc.observations[0].value, 2, "src/app.ts has 2 lines");
+  assert.strictEqual(loc.observations[0].value, 5, "src/app.ts has 2 lines, src/greet.ts 3");
   const deps = await until("dependencies observer", () => observer("dependencies"));
   assert.strictEqual(deps.observations[0].value, 1, "react is the only dependency");
+
+  // 1b. So does the structure of the TypeScript code: functions and
+  //     statements, where observers' items will fall.
+  const syntax = api.snapshot().report?.syntax;
+  assert.strictEqual(syntax?.status, "ok", JSON.stringify(syntax));
+  const greet = syntax.files.find((f) => f.path === "src/greet.ts");
+  assert.ok(greet && greet.statements.length === 2 && greet.functions.some((f) => f.name === "greet"), JSON.stringify(syntax.files));
 
   // 2. An observer is added by writing a file, nothing else. It is part of
   //    the project, so Adhuc first asks whether to run the project's
@@ -181,6 +191,24 @@ def observe():
 `);
   await until("the written observer replaces the placeholder", () => observer("fixme_count")?.status === "ok");
 
+  // 6d. A way of looking can be saved: it is written to .adhuc/views.json
+  //     (data that travels with the repository), read back, and removed.
+  const viewsFile = path.join(project, ".adhuc", "views.json");
+  await api.receive({ type: "saveView", compare: "call:console.log", title: "console.log() の比較" });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(viewsFile, "utf8")).views, [{ title: "console.log() の比較", compare: "call:console.log" }]);
+  await until("saved view in the state", () => api.snapshot().views.some((v) => v.compare === "call:console.log"));
+  // A view written by someone else (an agent, a teammate) is picked up too.
+  fs.writeFileSync(viewsFile, JSON.stringify({ views: [{ title: "TODO", compare: "o:todo/0" }] }));
+  await until("a view written to the file", () => api.snapshot().views.length === 1 && api.snapshot().views[0].title === "TODO");
+  // A broken file is reported, and nothing else stops.
+  fs.writeFileSync(viewsFile, "{not json");
+  await until("a broken views file is reported", () => api.snapshot().viewsError);
+  assert.deepStrictEqual(api.snapshot().views, []);
+  fs.writeFileSync(viewsFile, JSON.stringify({ views: [{ title: "TODO", compare: "o:todo/0" }] }));
+  await api.receive({ type: "removeView", compare: "o:todo/0" });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(viewsFile, "utf8")).views, []);
+  await until("removed", () => api.snapshot().views.length === 0 && !api.snapshot().viewsError);
+
   // 7. Setting up AI agents writes the CLI and the skill only once the user
   //    confirms, from the same engine build, and a skill Adhuc did not write is
   //    moved aside, never overwritten in place. (The home directory is a
@@ -249,5 +277,16 @@ def observe():
   }
   assert.deepStrictEqual(fs.readdirSync(outside), [], "nothing was written outside the project");
   assert.match(refused, /プロジェクトの外/, "the user is told why");
+
+  // 9b. Neither is a saved view.
+  refused = "";
+  w.showErrorMessage = async (m: string) => ((refused = m), undefined);
+  try {
+    await api.receive({ type: "saveView", compare: "call:x", title: "x" });
+  } finally {
+    w.showErrorMessage = original.error;
+  }
+  assert.deepStrictEqual(fs.readdirSync(outside), [], "no view was written outside the project");
+  assert.match(refused, /プロジェクトの外/);
 }
 
