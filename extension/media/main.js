@@ -28,6 +28,7 @@
   let lastGeneration = 0;
   let model = null;
   let found = []; // discoveries
+  let counting = false; // discoveries are being counted for the current model
   let map = null;
   let mapHost = null;
   let tip = null;
@@ -54,6 +55,7 @@
   const openFile = (path, line) => vscode.postMessage({ type: "openFile", path, line });
   const SOURCE = { builtin: "組み込み", user: "ユーザー", project: "プロジェクト" };
   const FAMILY = { call: "呼び出し", assign: "代入", kind: "構文", observer: "観測" };
+  const KIND = { function: "関数", arrow: "アロー関数", method: "メソッド", getter: "ゲッター", setter: "セッター", constructor: "コンストラクター", file: "ファイル" };
   const where = (path, line) => `${path.split("/").pop()}${line ? ":" + line : ""}`;
   const unitOf = (id) => (model && id ? model.unitById.get(id) : null);
 
@@ -206,7 +208,8 @@
       rules.length ? h("ul", { class: "finds" }, rules.map(ruleCard)) : null,
       similar.length ? h("h3", { class: "sub" }, "作りの似た関数") : null,
       similar.length ? h("ul", { class: "finds" }, similar.map(similarCard)) : null,
-      !found.length && model && model.stmts.length ? h("p", { class: "empty" }, "目立った規則や似た関数は見つかりませんでした（観測を足すと、見えるものが増えます）。") : null,
+      counting ? h("p", { class: "empty" }, "数えています…") : null,
+      !counting && !found.length && model && model.stmts.length ? h("p", { class: "empty" }, "目立った規則や似た関数は見つかりませんでした（観測を足すと、見えるものが増えます）。") : null,
       !model || !model.stmts.length ? h("p", { class: "empty" }, "TypeScript / JavaScript のファイルがないため、関数より細かい構造は読んでいません。観測の結果はファイル単位で地図に表示されます。") : null,
     );
   }
@@ -410,7 +413,7 @@
         "header",
         {},
         h("h2", {}, M.unitLabel(u)),
-        h("span", { class: "badge" }, u.kind === "file" ? "ファイル" : u.kind),
+        h("span", { class: "badge" }, KIND[u.kind] || u.kind),
         h("span", { class: "spacer" }),
         h("button", { class: "link", onclick: () => openFile(u.path, u.kind === "file" ? undefined : u.line) }, "コードを開く"),
       ),
@@ -426,7 +429,8 @@
       u.kind === "file" && !model.files.get(u.path).syntax ? h("p", { class: "note" }, "このファイルの構造は読んでいません（TypeScript / JavaScript 以外）。観測の結果はファイル単位です。") : null,
       said.length ? h("h3", { class: "sub" }, "観測が言っていること") : null,
       said.length ? h("ul", { class: "items" }, said.map((f) => saidRow(f, u))) : null,
-      own.length ? h("h3", { class: "sub" }, "書かれていること", h("span", { class: "meta" }, "　珍しいものから。クリックで出現箇所を比べる")) : null,
+      own.length ? h("h3", { class: "sub" }, "書かれていること") : null,
+      own.length ? h("p", { class: "note" }, "珍しいものから。クリックすると、その特徴が現れる場所を並べて比べます。") : null,
       own.length ? h("div", { class: "chips" }, own.slice(0, 60).map((f) => chip(f))) : null,
       near.length ? h("h3", { class: "sub" }, "作りの似た関数") : null,
       near.length
@@ -817,9 +821,18 @@
     state = msg;
     if (fresh) {
       model = M.build(msg.report);
-      found = M.discoveries(model, { limit: 24 });
       ensureMap();
       map.setModel(model, { place: ui.place });
+      // Counting discoveries is the slow part on large projects: the map is
+      // drawn first, and the list follows on the next turn.
+      const mine = model;
+      counting = true;
+      setTimeout(() => {
+        if (model !== mine) return;
+        found = M.discoveries(model, { limit: 24 });
+        counting = false;
+        render(true);
+      }, 30);
     }
     render(true);
   });

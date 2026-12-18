@@ -257,6 +257,8 @@
     };
     const st = m.stmts[s];
     put(st, SAME);
+    // An import is a fact about the whole file: what follows it is not "after" it.
+    if (st.kind === "import") return out;
     within(st, INSIDE);
     const block = m.blocks[st.block];
     for (let k = st.pos + 1; k < block.length; k++) {
@@ -316,6 +318,7 @@
   // ---- discoveries -------------------------------------------------------------
 
   const MAX_SITES = 400;
+  const TEST_FILE = /(^|\/)(tests?|__tests__|spec|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
 
   // discoveries finds features whose sites mostly share something around
   // them, and lists the sites that do not: "followed by X in 4 of 5". It also
@@ -356,7 +359,10 @@
         // How much more often c is around this feature than in any block.
         const lift = held / n / Math.max(presence.get(id) || 0, 1e-6);
         const specific = Math.min(1, Math.max(0.1, Math.log2(lift) / 5)) * (c.family === "kind" ? 0.5 : 1);
-        const score = (held / n) * Math.log2(1 + n) * specific * (f.family === "observer" || c.family === "observer" ? 1.5 : 1);
+        // Small rules with few exceptions are the surprising ones; a pattern
+        // repeated hundreds of times is regular, not news.
+        const tests = regions.every((r) => TEST_FILE.test(m.stmts[r.s].file)) ? 0.5 : 1;
+        const score = (held / n) * Math.log2(1 + Math.min(n, 12)) * specific * tests * (f.family === "observer" || c.family === "observer" ? 1.5 : 1);
         best.push({
           type: "rule",
           rule,
@@ -374,15 +380,17 @@
     out.push(...similarPairs(m));
     out.push(...matches(m).filter((d) => d.missing.length));
     out.sort((a, b) => b.score - a.score);
-    // One discovery per feature (and per pair), so that one busy feature does not fill the list.
+    // One discovery per feature (and per pair), so that one busy feature does
+    // not fill the list; each kind has its own share of it.
     const used = new Set();
+    const share = { rule: Math.ceil(limit * 0.7), similar: Math.ceil(limit * 0.25), match: 6 };
     const result = [];
     for (const d of out) {
       const keys = d.type === "rule" ? [d.pivot.id, d.pivot.id + "|" + d.with.id, d.with.id + "|" + d.pivot.id] : d.type === "match" ? [d.id] : [d.a.id + "~" + d.b.id];
-      if (keys.some((k) => used.has(k))) continue;
+      if (keys.some((k) => used.has(k)) || share[d.type] <= 0) continue;
       keys.forEach((k) => used.add(k));
+      share[d.type]--;
       result.push(d);
-      if (result.length >= limit) break;
     }
     return result;
   }

@@ -75,6 +75,9 @@ def observe():
         for i, line in enumerate(text.splitlines()):
             if "from" not in line and "import" not in line and "require" not in line:
                 continue
+            head = line.lstrip()
+            if head.startswith("//") or head.startswith("*") or head.startswith("/*"):
+                continue  # コメント（JSDoc の import('x') など）
             for pat in JS_PATTERNS:
                 for spec in re.findall(pat, line):
                     name = js_package(spec)

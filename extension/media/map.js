@@ -118,7 +118,7 @@
         const dir = dirNode(path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
         const a = (order.get(path) / Math.max(1, sorted.length)) * Math.PI * 2;
         const own = parsed ? Math.max(0, u.stmts.length) : u.size;
-        const r = parsed ? 3.2 + Math.min(6, Math.sqrt(own) * 0.6) : 2.4 + Math.sqrt(own) * 1.1;
+        const r = parsed ? 3.2 + Math.min(6, Math.sqrt(own) * 0.6) : 2.4 + Math.min(9, Math.sqrt(own) * 0.9);
         const n = add({ id: u.id, type: "file", unit: u, parsed, r, charge: 1 + r / 5, x: dir.x + Math.cos(a) * 30 + S.hash(u.id) * 8, y: dir.y + Math.sin(a) * 30 + S.hash(u.id + "y") * 8, hue: hue(path) });
         byUnit.set(u.index, n);
         links.push({ a: n.index, b: dir.index, len: 26, k: 0.8, type: "tree" });
@@ -474,8 +474,8 @@
         const s = toScreen(n);
         if (s.x < -50 || s.y < -20 || s.x > st.size.w + 50 || s.y > st.size.h + 20) continue;
         const special = n === st.selected || n === st.hover || (focus && focus.has(n.unit.index));
-        const rank = special ? 1e9 : n.r * view.k * (n.type === "file" ? 0.6 : 1);
-        if (!special && rank < 9) continue;
+        const rank = special ? 1e9 : n.type === "file" ? n.r * view.k * 0.5 - 2 : n.r * view.k;
+        if (!special && rank < (n.type === "file" ? 8 : 9)) continue;
         want.push({ n, s, rank, special });
       }
       want.sort((a, b) => b.rank - a.rank);

@@ -187,6 +187,9 @@ func isolate(command string, input any, limits Limits, maxOut int) ([]byte, int,
 	stderr := &headBuffer{max: maxChildStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, errTimeout // the time ran out before it could start
+		}
 		return nil, 0, fmt.Errorf("cannot start the process: %v", err)
 	}
 	// The child waits for its job on stdin, so it cannot run any observer code
