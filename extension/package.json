@@ -1,8 +1,8 @@
 {
   "name": "adhuc",
   "displayName": "Adhuc",
-  "description": "コードを、みせものに。プロジェクトを一枚の地図として見せ、知りたいことを「観測」として後から足せる。— See your codebase as a living map, and add what you want to watch.",
-  "version": "0.2.0",
+  "description": "コードを、みせものに。関数を星図のように眺め、いつもと違うところに気付き、知りたいことを「観測」として足せる。— See your code as a star map, notice what is unlike the rest, and add what you want to watch.",
+  "version": "0.3.0",
   "publisher": "otonasi-muonn",
   "license": "MIT",
   "icon": "images/icon.png",

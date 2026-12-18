@@ -7,10 +7,13 @@
 | | |
 | --- | --- |
 | `engine/` | Go 製の実行基盤（`adhuc` CLI）。Starlark の観測プログラムを観測ごとの子プロセスで実行し、共通規格（JSON）で結果を出す |
+| `engine/syntax.go`・`engine/index.go` | TypeScript / JavaScript の構造（関数と文）を読む。tree-sitter（gotreesitter）の構文木を、ブロック・順序・入れ子・呼び出し・代入に絞る。索引は隔離されたプロセスで作り、内容ごとに保存する |
 | `engine/observers/` | 最初から入っている観測。利用者が追加するものと同じ仕組み |
 | `engine/GUIDE.md` | 観測プログラムの書き方と共通規格 v1（`adhuc guide` で表示） |
 | `engine/SKILL.md` | AI エージェント向けのスキル（`adhuc skill`）。CLI と同じビルドから生成される |
-| `extension/` | VS Code 拡張。地図・棚・詳細、問題パネル、実行の許可、AI エージェントの設定 |
+| `extension/` | VS Code 拡張。星図・気付き・比較・棚、問題パネル、実行の許可、保存した見方、AI エージェントの設定 |
+| `extension/media/model.js` | 観測どうしを組み合わせる中核：項目を文と関数に置く、場所を比べる、気付きを数える、名前で照らし合わせる、関数の似かた。DOM に依存せず、Node.js でもテストできる |
+| `extension/media/sim.js`・`map.js`・`main.js` | 力学配置、星図の描画と操作、画面 |
 | `.adhuc/observers/` | Adhuc 自身の開発のための観測（共通規格が Engine・GUIDE・Webview で揃っているか） |
 | `tools/measure/` | 測定に使ったプログラム |
 
@@ -24,13 +27,17 @@
 cd extension
 npm ci
 npm run build        # このマシン用のエンジン（extension/bin）と拡張をビルド
-npm test             # VS Code を起動して、観測の追加から表示・許可・取り消しまでの一連の動作を確かめる
+npm test             # 組み合わせの計算（test/model.test.js：ビルドしたエンジンで実際に観測した結果を使う）と、
+                     # VS Code を起動して、観測の追加から表示・許可・取り消し・見方の保存までの一連の動作を確かめる
+npm run test:model   # 組み合わせの計算だけ
 npm run package      # 全プラットフォームのエンジンを入れた adhuc-<version>.vsix を作る
 ```
 
 ```sh
 cd engine && go test ./...                        # エンジンのテスト
 extension/bin/adhuc run --root <dir> --only <id>  # CLI で観測結果（JSON）を確認
+extension/bin/adhuc run --root <dir> --syntax     # 構造の索引も含めた結果
+extension/bin/adhuc syntax <file>                 # 1 ファイルの構造（観測の syntax() が返すもの）
 ```
 
 - VS Code でこのリポジトリを開き、F5（Run Adhuc）で拡張を起動できる。

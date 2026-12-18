@@ -271,6 +271,9 @@ func (w *Workspace) Syntax(p string) (starlark.Value, error) {
 	if v, ok := w.syntaxes[p]; ok {
 		return v, nil
 	}
+	if len(w.syntaxes) >= 8 {
+		w.syntaxes = nil // a few recent files are kept; older ones are read again if asked for
+	}
 	lang := syntaxLanguage(p)
 	if lang == "" {
 		return starlark.None, nil

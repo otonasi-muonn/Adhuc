@@ -20,6 +20,9 @@ const TARGETS = [
   ["linux-arm64", "linux", "arm64"],
 ];
 
+// The tree-sitter grammars engine/syntax.go imports.
+const GRAMMARS = ["javascript", "typescript", "tsx"];
+
 const go = (args, env = {}) => execFileSync("go", args, { cwd: engine, encoding: "utf8", env: { ...process.env, ...env } });
 
 function build(out, env) {
@@ -61,6 +64,20 @@ function writeNotices(binaries) {
       .sort((a, b) => a.path.localeCompare(b.path))
       .map((m) => [m.path, m.version, `https://pkg.go.dev/${m.path}`, licenseIn(path.join(cache, `${escape(m.path)}@${m.version}`))]),
   ];
+  // gotreesitter carries tree-sitter grammar tables; the engine links only
+  // the grammars it imports (engine/syntax.go). Their licenses come from
+  // gotreesitter's own audit file, and a copyleft one stops the build.
+  const gts = [...modules.values()].find((m) => m.path === "github.com/odvcencio/gotreesitter");
+  if (gts) {
+    const dir = path.join(cache, `${escape(gts.path)}@${gts.version}`);
+    const audit = JSON.parse(fs.readFileSync(path.join(dir, "licenses", "grammars.json"), "utf8")).entries;
+    for (const name of GRAMMARS) {
+      const g = audit.find((e) => e.name === name);
+      if (!g || g.copyleft || g.spdx !== "MIT") throw new Error(`grammar ${name}: unexpected license ${g && g.spdx}`);
+      const text = fs.readFileSync(path.join(dir, "licenses", "texts", "MIT.txt"), "utf8").trim();
+      sections.push([`tree-sitter grammar "${name}" (in gotreesitter)`, g.ref.slice(0, 12), g.repo, `${g.copyright_holders.join("\n")}\n\n${text}`]);
+    }
+  }
   const text = [
     "Adhuc's engine binaries (bin/*) include the following third-party software.",
     "",

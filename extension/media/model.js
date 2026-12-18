@@ -62,7 +62,14 @@
           siblings.set(parent, k + 1);
           local = `λ${k + 1}`;
         }
-        const chain = parent >= 0 ? m.units[parent].chain + "/" + local : local;
+        let chain = parent >= 0 ? m.units[parent].chain + "/" + local : local;
+        // Siblings can share a name (two useEffect(…) in one component, a
+        // getter and a setter): the later ones are told apart by their order.
+        if (m.unitById.has(`${file.path}::${chain}`)) {
+          let k = 2;
+          while (m.unitById.has(`${file.path}::${chain}#${k}`)) k++;
+          chain = `${chain}#${k}`;
+        }
         const u = unit(m, { id: `${file.path}::${chain}`, chain, name: fn.name, kind: fn.kind, path: file.path, line: fn.line, end: fn.end, parent, params: fn.params });
         file.fns.push(u.index);
         void i;
@@ -307,6 +314,11 @@
     }
     const groups = [...patterns.values()].sort((a, b) => b.length - a.length);
     groups.forEach((g, i) => g.forEach((s) => (s.group = i)));
+    // How many sites have each column at all, and directly.
+    columns.forEach((c, i) => {
+      c.direct = sites.filter((s) => s.cells[i] === "direct").length;
+      c.any = sites.filter((s) => s.cells[i]).length;
+    });
     return { pivot, sites, columns, groups, unplaced, partial: m.partial.has(pivotId) };
   }
 

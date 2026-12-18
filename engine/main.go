@@ -103,6 +103,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "adhuc:", err)
 			return 1
 		}
+		if len(src) > maxParseBytes {
+			fmt.Fprintf(stderr, "adhuc: larger than %d KB; Adhuc does not read the structure of such files\n", maxParseBytes>>10)
+			return 1
+		}
 		s, err := ParseSyntax(lang, src)
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)
@@ -214,18 +218,15 @@ func observe(root string, sel selection, limits Limits) (*Report, error) {
 			return nil, fmt.Errorf("no observer with ID %q", id)
 		}
 	}
-	// The index is read while the observers run: they do not wait for it
-	// (an observer that asks for structure reads the same cache or parses).
+	// The index is read first: it stores each file's structure, so observers
+	// that ask for it (syntax()) read what was parsed instead of parsing the
+	// same files again, and do not spend their own time limit on it. With the
+	// cache warm this takes a fraction of the run.
 	var syntax json.RawMessage
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if sel.syntax {
-			syntax = runSyntax(ws)
-		}
-	}()
+	if sel.syntax {
+		syntax = runSyntax(ws)
+	}
 	results := RunAll(ws, obs, limits)
-	<-done
 	return &Report{
 		Version:   StandardVersion,
 		Engine:    EngineVersion,

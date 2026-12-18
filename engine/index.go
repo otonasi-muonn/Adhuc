@@ -29,6 +29,7 @@ var syntaxLimits = Limits{Timeout: 60 * time.Second, MemoryMB: 1024}
 // is at most maxIndexOutput.
 const (
 	maxIndexStatements = 200000
+	maxIndexBytes      = 48 << 20 // what files may add up to; below maxIndexOutput
 	maxIndexOutput     = 64 << 20
 )
 
@@ -160,6 +161,7 @@ func indexSyntax(ws *Workspace, files []string, cache string) SyntaxIndex {
 	wg.Wait()
 
 	idx := SyntaxIndex{Status: "ok", Files: []SyntaxFile{}}
+	size := 0
 	order := make([]int, len(files))
 	for i := range order {
 		order[i] = i
@@ -172,7 +174,10 @@ func indexSyntax(ws *Workspace, files []string, cache string) SyntaxIndex {
 			idx.Skipped = append(idx.Skipped, SkippedFile{Path: files[i], Reason: r.reason})
 		case idx.Statements+len(r.s.Statements) > maxIndexStatements:
 			idx.Skipped = append(idx.Skipped, SkippedFile{Path: files[i], Reason: fmt.Sprintf("the index is full (%d statements)", maxIndexStatements)})
+		case size+jsonSize(r.s) > maxIndexBytes:
+			idx.Skipped = append(idx.Skipped, SkippedFile{Path: files[i], Reason: fmt.Sprintf("the index is full (%d MB)", maxIndexBytes>>20)})
 		default:
+			size += jsonSize(r.s)
 			idx.Files = append(idx.Files, SyntaxFile{Path: files[i], Syntax: r.s})
 			idx.Statements += len(r.s.Statements)
 			if r.cached {
@@ -182,6 +187,11 @@ func indexSyntax(ws *Workspace, files []string, cache string) SyntaxIndex {
 	}
 	idx.DurationMs = time.Since(start).Milliseconds()
 	return idx
+}
+
+func jsonSize(s *Syntax) int {
+	data, _ := json.Marshal(s)
+	return len(data) + 64
 }
 
 // readSource reads a file to parse, or says why it is not parsed.

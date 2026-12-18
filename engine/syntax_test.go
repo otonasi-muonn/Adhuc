@@ -291,3 +291,52 @@ func keys(m map[string]Function) []string {
 	}
 	return out
 }
+
+// Shapes found in review: namespace bodies are blocks, `else if` chains are
+// flat, the operator of an update is its own, and a file nested beyond
+// reason is bounded instead of growing the index with its depth.
+func TestSyntaxShapes(t *testing.T) {
+	s := parseFixture(t, "typescript", `namespace N { a(); b(); }
+function f(x: number) {
+  if (x === 1) { one(); }
+  else if (x === 2) { two(); }
+  else if (x === 3) { three(); }
+  a[i--]++;
+}
+`)
+	byText := map[string]Statement{}
+	for _, st := range s.Statements {
+		byText[st.Text] = st
+	}
+	if a, b := byText["a();"], byText["b();"]; a.Block != b.Block || a.Parent != 0 || a.Depth != 1 {
+		t.Errorf("namespace body: a=%+v b=%+v", a, b)
+	}
+	for _, text := range []string{"two();", "three();"} {
+		if d := byText[text].Depth; d != 1 {
+			t.Errorf("%s in an else-if chain: depth %d, want 1", text, d)
+		}
+	}
+	if got := byText["a[i--]++;"].Assigns; !has(got, "a[]++") || !has(got, "i--") {
+		t.Errorf("update operators: %v", got)
+	}
+
+	deep := strings.Repeat("if (x) {\n", 200) + "y();\n" + strings.Repeat("}\n", 200)
+	d := parseFixture(t, "javascript", deep)
+	max := 0
+	for _, st := range d.Statements {
+		max = maxInt(max, st.Depth)
+	}
+	if max >= maxDepth || len(d.Statements) > maxDepth+1 {
+		t.Errorf("nesting is bounded: depth %d, %d statements", max, len(d.Statements))
+	}
+	if last := d.Statements[len(d.Statements)-1]; !has(last.Calls, "y") {
+		t.Errorf("what is deeper than the bound belongs to the statement at the bound: %+v", last)
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

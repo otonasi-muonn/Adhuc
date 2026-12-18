@@ -12,6 +12,7 @@ package main
 // resolved function. Nothing here claims more than the parse shows.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -38,10 +39,19 @@ const syntaxFormat = 1
 const maxParseBytes = 1 << 20
 
 // parseTimeout and parseMemory bound one file's parse, inside the process
-// limits of whoever parses it.
+// limits of whoever parses it; extractTimeout bounds reducing the tree.
 const (
-	parseTimeout = 3 * time.Second
-	parseMemory  = 192 << 20
+	parseTimeout   = 3 * time.Second
+	parseMemory    = 192 << 20
+	extractTimeout = 2 * time.Second
+)
+
+// Bounds on what one file can make the index hold, whatever its shape:
+// statements nested deeper than maxDepth belong to their ancestor at that
+// depth, and one statement keeps at most maxFeatures calls and assignments.
+const (
+	maxDepth    = 64
+	maxFeatures = 100
 )
 
 // Syntax is one file's structure.
@@ -119,6 +129,10 @@ func ParseSyntax(lang string, src []byte) (s *Syntax, err error) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
+			if r == errStoppedEarly {
+				s, err = nil, errStoppedEarly
+				return
+			}
 			s, err = nil, fmt.Errorf("the parser failed: %v", r)
 		}
 	}()
@@ -130,10 +144,12 @@ func ParseSyntax(lang string, src []byte) (s *Syntax, err error) {
 		return nil, err
 	}
 	defer tree.Release()
-	if tree.ParseStoppedEarly() {
+	// A tree whose error recovery was cut short by the timeout differs from
+	// the full parse even though it reads as accepted; neither is used.
+	if tree.ParseStoppedEarly() || tree.RetryStopReason() != ts.ParseStopNone {
 		return nil, errStoppedEarly
 	}
-	x := &extractor{src: src, g: g, out: &Syntax{Lang: lang, Functions: []Function{}, Statements: []Statement{}}}
+	x := &extractor{src: src, g: g, out: &Syntax{Lang: lang, Functions: []Function{}, Statements: []Statement{}}, deadline: time.Now().Add(extractTimeout)}
 	root := tree.RootNode()
 	x.countErrors(root)
 	x.block(root, -1, -1, 0, true)
@@ -141,10 +157,20 @@ func ParseSyntax(lang string, src []byte) (s *Syntax, err error) {
 }
 
 type extractor struct {
-	src    []byte
-	g      *ts.Language
-	out    *Syntax
-	blocks int
+	src      []byte
+	g        *ts.Language
+	out      *Syntax
+	blocks   int
+	steps    int
+	deadline time.Time
+}
+
+// tick stops an extraction that takes too long (a pathological file).
+func (x *extractor) tick() {
+	x.steps++
+	if x.steps&4095 == 0 && time.Now().After(x.deadline) {
+		panic(errStoppedEarly)
+	}
 }
 
 func (x *extractor) typ(n *ts.Node) string  { return n.Type(x.g) }
@@ -244,8 +270,9 @@ func (x *extractor) statement(n *ts.Node, fn, parent, depth, block int) {
 	}
 	start, end := lines(n)
 	idx := len(x.out.Statements)
+	x.tick()
 	x.out.Statements = append(x.out.Statements, Statement{
-		Kind: kind, Line: start, End: end, Fn: fn, Parent: parent, Block: block, Depth: depth, Text: firstLine(x.text(n)),
+		Kind: kind, Line: start, End: end, Fn: fn, Parent: parent, Block: block, Depth: depth, Text: firstLine(x.src[n.StartByte():min(int(n.EndByte()), int(n.StartByte())+512)]),
 	})
 	if isFunctionNode(t) {
 		if body := x.field(n, "body"); body != nil && x.typ(body) == "statement_block" {
@@ -255,6 +282,7 @@ func (x *extractor) statement(n *ts.Node, fn, parent, depth, block int) {
 	}
 	// The parts of a statement that hold statements of their own.
 	var nested []*ts.Node
+	var module *ts.Node // a namespace written inside the statement
 	add := func(c *ts.Node) {
 		if c != nil {
 			nested = append(nested, c)
@@ -274,6 +302,18 @@ func (x *extractor) statement(n *ts.Node, fn, parent, depth, block int) {
 		add(x.field(n, "body"))
 	case "statement_block":
 		add(n)
+	case "expression_statement", "export_statement":
+		// `namespace N { ... }` is written as an expression in TypeScript's
+		// grammar; its body holds statements like any block.
+		for i := 0; i < n.NamedChildCount(); i++ {
+			c := n.NamedChild(i)
+			if ct := x.typ(c); ct == "internal_module" || ct == "module" {
+				if body := x.field(c, "body"); body != nil {
+					add(body)
+					module = c
+				}
+			}
+		}
 	}
 	isNested := func(c *ts.Node) bool {
 		for _, s := range nested {
@@ -286,12 +326,25 @@ func (x *extractor) statement(n *ts.Node, fn, parent, depth, block int) {
 	if t != "statement_block" {
 		for i := 0; i < n.ChildCount(); i++ {
 			c := n.Child(i)
+			if c == module {
+				for j := 0; j < c.ChildCount(); j++ {
+					if cc := c.Child(j); !isNested(cc) {
+						x.scan(cc, idx, fn)
+					}
+				}
+				continue
+			}
 			if !isNested(c) {
 				x.scan(c, idx, fn)
 			}
 		}
 	}
 	for _, c := range nested {
+		if depth+1 >= maxDepth {
+			// Too deep to keep apart: what is inside belongs to this statement.
+			x.scan(c, idx, fn)
+			continue
+		}
 		x.slot(c, fn, idx, depth+1)
 	}
 }
@@ -303,7 +356,13 @@ func (x *extractor) slot(n *ts.Node, fn, parent, depth int) {
 		x.block(n, fn, parent, depth, true)
 	case "else_clause":
 		for i := 0; i < n.NamedChildCount(); i++ {
-			x.slot(n.NamedChild(i), fn, parent, depth)
+			c := n.NamedChild(i)
+			if x.typ(c) == "if_statement" {
+				// `else if` continues the chain; it is not one level deeper.
+				x.block(c, fn, parent, depth-1, false)
+				continue
+			}
+			x.slot(c, fn, parent, depth)
 		}
 	case "catch_clause", "finally_clause":
 		if b := x.field(n, "body"); b != nil {
@@ -338,6 +397,7 @@ func (x *extractor) scan(n *ts.Node, stmt, fn int) {
 	if n.IsExtra() {
 		return
 	}
+	x.tick()
 	t := x.typ(n)
 	if isFunctionNode(t) {
 		body := x.field(n, "body")
@@ -375,7 +435,7 @@ func (x *extractor) scan(n *ts.Node, stmt, fn int) {
 		case "update_expression":
 			if k := x.ref(x.field(n, "argument"), 0); k != "" && k != "…" {
 				op := "++"
-				if strings.Contains(x.text(n), "--") {
+				if o := x.field(n, "operator"); o != nil && x.text(o) == "--" {
 					op = "--"
 				}
 				s.Assigns = appendOnce(s.Assigns, k+op)
@@ -388,6 +448,9 @@ func (x *extractor) scan(n *ts.Node, stmt, fn int) {
 }
 
 func appendOnce(list []string, s string) []string {
+	if len(list) >= maxFeatures {
+		return list
+	}
 	for _, v := range list {
 		if v == s {
 			return list
@@ -601,12 +664,13 @@ func unquote(s string) string {
 	return s
 }
 
-// firstLine is a statement's first line with its spacing collapsed.
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
+// firstLine is a statement's first line with its spacing collapsed, read
+// from the start of its source (never the whole statement).
+func firstLine(src []byte) string {
+	if i := bytes.IndexByte(src, '\n'); i >= 0 {
+		src = src[:i]
 	}
-	return clip(strings.Join(strings.Fields(s), " "), 120)
+	return clip(strings.Join(strings.Fields(string(src)), " "), 120)
 }
 
 // ---- the cache -----------------------------------------------------------

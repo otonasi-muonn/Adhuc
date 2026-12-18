@@ -60,9 +60,17 @@
   const unitOf = (id) => (model && id ? model.unitById.get(id) : null);
 
   function go(panel, patch) {
+    const place = () => [ui.panel, ui.pivot, ui.match, (ui.pair || []).join()].join("|");
+    const before = place();
     Object.assign(ui, patch || {}, { panel });
     persist();
     render();
+    // Opening a comparison, a pair, or a name match flies the map to its places.
+    if (map && before !== place()) {
+      const ov = overlayFor();
+      if (ov && (ov.kind === "compare" || ov.kind === "pair" || ov.kind === "match") && ov.units.size) map.frame([...ov.units.keys()]);
+      else if (panel === "home") map.fit();
+    }
   }
 
   // ---- lenses: one observer seen through its shapes ---------------------------
@@ -160,8 +168,7 @@
   // not around it, or only nested where most have it directly.
   function oddSite(c, s, col) {
     if (col < 0) return s.group > 0 && c.groups[0].length > 1;
-    const direct = c.sites.filter((x) => x.cells[col] === "direct").length;
-    const any = c.sites.filter((x) => x.cells[col]).length;
+    const { direct, any } = c.columns[col];
     if (any === c.sites.length && direct < any) return s.cells[col] === "deep";
     return any >= c.sites.length / 2 ? !s.cells[col] : !!s.cells[col];
   }
@@ -172,14 +179,16 @@
     return neighbourCache.data.near[u.index] || [];
   }
 
-  let compareCache = null;
-  function comparison() {
-    const key = ui.pivot + "|" + ui.all;
-    if (compareCache && compareCache.model === model && compareCache.key === key) return compareCache.c;
-    const c = M.compare(model, ui.pivot, { all: ui.all });
-    compareCache = { model, key, c };
-    return c;
+  // Comparisons are kept per model, so the shelf's saved views and the
+  // open comparison are counted once per report, not on every render.
+  let compareCache = { model: null, map: new Map() };
+  function compareOf(id, all) {
+    if (compareCache.model !== model) compareCache = { model, map: new Map() };
+    const key = id + "|" + !!all;
+    if (!compareCache.map.has(key)) compareCache.map.set(key, M.compare(model, id, { all }));
+    return compareCache.map.get(key);
   }
+  const comparison = () => compareOf(ui.pivot, ui.all);
 
   // ---- the side: what was noticed ------------------------------------------------
 
@@ -321,11 +330,13 @@
 
   function compareView() {
     const c = comparison();
-    if (!c) return h("article", { class: "details" }, back(), h("p", { class: "empty" }, "この特徴は、いまのコードには見当たりません（コードか観測が変わった可能性があります）。"), saveButton());
+    const saved = (state.views || []).some((v) => v.compare === ui.pivot);
+    if (!c) return h("article", { class: "details" }, back(), h("p", { class: "empty" }, "この特徴は、いまのコードには見当たりません（コードか観測が変わった可能性があります）。"), h("div", { class: "actions" }, saveButton(saved)));
     const n = c.sites.length;
     const col = c.columns.findIndex((x) => x.feature.id === ui.column);
     const cols = c.columns.slice(0, ui.all ? 40 : 12);
-    const pinned = (state.views || []).some((v) => v.compare === ui.pivot);
+    const pinned = saved;
+    const LIMIT = 200; // rows drawn at first; the rest on request
     const head = h(
       "tr",
       {},
@@ -341,9 +352,13 @@
       ),
     );
     const rows = [];
+    let drawn = 0;
+    const everything = ui.expanded.has("compare:" + ui.pivot);
     c.groups.forEach((g, gi) => {
+      if (!everything && drawn >= LIMIT) return;
       if (c.groups.length > 1) rows.push(h("tr", { class: "group" }, h("td", { colspan: String(cols.length + 2) }, gi === 0 && g.length > 1 ? `最も多い形 — ${g.length} か所` : `${g.length} か所`)));
       for (const s of g) {
+        if (!everything && drawn++ >= LIMIT) break;
         const odd = oddSite(c, s, col);
         const sig = h("canvas", { class: "sigil", width: "40", height: "40" });
         drawSigil(sig, s.cells.slice(0, cols.length), odd);
@@ -367,6 +382,7 @@
       c.partial ? h("p", { class: "note" }, "この観測の項目は上限で打ち切られているため、一部の場所だけを比べています。") : null,
       c.unplaced ? h("p", { class: "note" }, `${c.unplaced} 件は行を持たないか、文の外にあるため比べていません。`) : null,
       n ? h("div", { class: "table-wrap" }, h("table", { class: "matrix" }, h("thead", {}, head), h("tbody", {}, rows))) : h("p", { class: "empty" }, "文の中に現れる場所がありません。"),
+      c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
       c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる特徴だけにする" : `すべての特徴を表示（${c.columns.length}）`) : null,
       h("div", { class: "actions" }, saveButton(pinned)),
     );
@@ -375,9 +391,10 @@
   function saveButton(pinned) {
     if (!ui.pivot) return null;
     const f = model && model.features.get(ui.pivot);
+    const kept = (state.views || []).find((v) => v.compare === ui.pivot);
     return pinned
       ? h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "保存した見方から外す")
-      : h("button", { onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : ui.pivot }) }, "見方として保存");
+      : h("button", { onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : kept ? kept.title : ui.pivot }) }, "見方として保存");
   }
 
   function drawSigil(canvas, cells, odd) {
@@ -670,7 +687,7 @@
     );
     for (const v of state.views || []) {
       const f = model && model.features.get(v.compare);
-      const c = f ? M.compare(model, v.compare) : null;
+      const c = f ? compareOf(v.compare, false) : null;
       tiles.push(
         h(
           "button",
@@ -756,11 +773,13 @@
     const sideEl = document.querySelector(".side");
     const scroll = keepScroll && sideEl ? sideEl.scrollTop : 0;
     const slider = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(ui.place * 100)), class: "place", title: "星の位置を決めるもの：左はコードが書かれている場所（ディレクトリ・ファイル）、右は作りの似かた（呼び出し・代入・観測の結果）" });
-    slider.addEventListener("input", () => {
+    const onPlace = () => {
       ui.place = Number(slider.value) / 100;
       persist();
       if (map) map.setPlace(ui.place);
-    });
+    };
+    slider.addEventListener("input", onPlace);
+    slider.addEventListener("change", onPlace); // assistive technology sets the value without input events
     const header = h(
       "header",
       { class: "top" },
@@ -825,6 +844,7 @@
       return;
     }
     if (msg.type !== "state") return;
+    if (msg.same) msg.report = state && state.report; // only the rest changed
     const fresh = msg.report && (!model || msg.generation !== lastGeneration);
     if (msg.generation !== lastGeneration && state && state.report) {
       previous = state.report;
@@ -842,9 +862,15 @@
       counting = true;
       setTimeout(() => {
         if (model !== mine) return;
-        found = M.discoveries(model, { limit: 24 });
-        counting = false;
-        render(true);
+        try {
+          found = M.discoveries(model, { limit: 24 });
+        } catch (e) {
+          found = [];
+          console.error("Adhuc: counting discoveries failed", e);
+        } finally {
+          counting = false;
+          render(true);
+        }
       }, 30);
     }
     render(true);

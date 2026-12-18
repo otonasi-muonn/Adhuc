@@ -204,9 +204,12 @@
         if (st.autofit && !st.touched) fit(false, true);
       }
       draw();
+      // When the layout comes to rest, frame it, unless the user moved the view.
+      if (st.wasBusy && !busy && !st.touched) fit(true);
+      st.wasBusy = busy;
       const now = performance.now();
       for (const [id, t] of st.changed) if (now - t > 2400) st.changed.delete(id);
-      if (busy || st.changed.size || (st.overlay && st.overlay.kind === "compare")) kick();
+      if (busy || st.changed.size) kick();
     }
 
     function resize() {
@@ -408,10 +411,13 @@
         for (const [ui, sites] of ov.sites) {
           const n = st.byUnit.get(ui);
           if (!n) continue;
+          // Several sites of one function sit on a ring around it, far
+          // enough apart not to touch.
+          const k = sites.length;
+          const ring = n.r + px * Math.max(20, (k * 19) / (Math.PI * 2));
           sites.forEach((s, i) => {
-            const a = -Math.PI / 2 + (i - (sites.length - 1) / 2) * 0.55;
-            const rr = n.r + 13 * px + 9 * px;
-            sigil(ctx, n.x + Math.cos(a) * rr, n.y + Math.sin(a) * rr, 8 * px, s.cells, s.odd ? c.accent : c.fg, px, s.odd ? 1 : 0.75, now);
+            const a = -Math.PI / 2 + (k === 1 ? 0 : (i / k) * Math.PI * 2);
+            sigil(ctx, n.x + Math.cos(a) * ring, n.y + Math.sin(a) * ring, 8 * px, s.cells, s.odd ? c.accent : c.fg, px, s.odd ? 1 : 0.75, now);
           });
         }
       }
@@ -504,8 +510,10 @@
 
     // ---- fitting, hit testing, input -----------------------------------------
 
-    function fit(animate, follow) {
-      const pts = st.nodes.filter((n) => n.type !== "dir");
+    // fit frames all stars, or only some (a comparison's places). Framing
+    // only some is a choice the settling layout must not undo.
+    function fit(animate, follow, only) {
+      const pts = only || st.nodes.filter((n) => n.type !== "dir");
       if (!pts.length) return;
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (const n of pts) {
@@ -515,7 +523,8 @@
         y1 = Math.max(y1, n.y + n.r);
       }
       const w = st.size.w || 600, h = st.size.h || 400;
-      const k = Math.min(2.5, Math.max(0.05, Math.min((w - 60) / (x1 - x0 || 1), (h - 60) / (y1 - y0 || 1))));
+      const pad = only ? 180 : 60; // room for sigils and names around framed stars
+      const k = Math.min(only ? 2 : 2.5, Math.max(0.05, Math.min((w - pad) / Math.max(1, x1 - x0), (h - pad) / Math.max(1, y1 - y0))));
       const target = { k, x: -((x0 + x1) / 2) * k, y: -((y0 + y1) / 2) * k };
       st.fitted = true;
       if (follow) {
@@ -530,11 +539,11 @@
         kick();
         return;
       }
-      st.touched = false;
+      st.touched = !!only;
       const from = { ...view };
       const start = performance.now();
       const step = (now) => {
-        const p = Math.min(1, (now - start) / 400);
+        const p = Math.min(1, (now - start) / 450);
         const e = 1 - Math.pow(1 - p, 3);
         view.k = from.k + (target.k - from.k) * e;
         view.x = from.x + (target.x - from.x) * e;
@@ -543,6 +552,12 @@
         if (p < 1) requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
+    }
+
+    // frameUnits flies the view to some units.
+    function frameUnits(units) {
+      const nodes = units.map((u) => st.byUnit.get(u)).filter(Boolean);
+      if (nodes.length) fit(true, false, nodes);
     }
 
     function at(ev) {
@@ -644,7 +659,7 @@
       kick();
     }
 
-    return { setModel, setPlace, setOverlay, select, reveal, fit: () => fit(true), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
+    return { setModel, setPlace, setOverlay, select, reveal, frame: frameUnits, fit: () => fit(true), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
   }
 
   // sigil draws a site's make-up: one spoke per column, solid when the

@@ -406,7 +406,22 @@ function setState(next: ViewState) {
   const count = state.report?.observers.length ?? 0;
   statusItem.text = state.running ? "$(sync~spin) Adhuc" : failed ? `$(eye) Adhuc $(warning) ${failed}` : "$(eye) Adhuc";
   statusItem.tooltip = state.error ? `Adhuc: ${state.error}` : `Adhuc: ${count} 個の観測${failed ? `（${failed} 個がエラー）` : ""}`;
-  panel?.webview.postMessage(state);
+  post();
+}
+
+// The report (which can hold megabytes of structure) is sent to the webview
+// once per observation; other changes (running, saved views) go without it.
+let postedGeneration = -1;
+function post() {
+  if (!panel) {
+    return;
+  }
+  if (state.generation === postedGeneration && state.report) {
+    panel.webview.postMessage({ ...state, report: undefined, same: true });
+  } else {
+    postedGeneration = state.generation;
+    panel.webview.postMessage(state);
+  }
 }
 
 // Items an observer marks warning or error become ordinary VS Code problems:
@@ -491,7 +506,8 @@ function openPanel() {
 async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string }) {
   switch (msg.type) {
     case "ready":
-      panel?.webview.postMessage(state);
+      postedGeneration = -1;
+      post();
       break;
     case "refresh":
       refresh(true);
@@ -570,17 +586,21 @@ function viewsFile(root: string): string {
 
 function viewsStamp(): string {
   const root = workspaceRoot();
-  const st = root ? fs.lstatSync(viewsFile(root), { throwIfNoEntry: false }) : undefined;
-  return st ? `${st.mtimeMs}:${st.size}` : "-";
+  try {
+    const st = root ? fs.lstatSync(viewsFile(root), { throwIfNoEntry: false }) : undefined;
+    return st ? `${st.mtimeMs}:${st.size}` : "-";
+  } catch (e) {
+    return `error:${(e as Error).message}`; // a link loop or no access: readViews says so
+  }
 }
 
 function readViews(root: string): { views: View[]; error?: string } {
   const file = viewsFile(root);
-  const st = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!st) {
-    return { views: [] };
-  }
   try {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st) {
+      return { views: [] };
+    }
     if (!st.isFile()) {
       throw new Error("通常のファイルではありません");
     }
