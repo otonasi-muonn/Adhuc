@@ -1,5 +1,5 @@
 title = "外部パッケージの import"
-description = "コードが import / require している外部パッケージ（TypeScript / JavaScript / Go）。相対パス、Node.js と Go の標準ライブラリ、自分のモジュールは除きます。文字列の照合による近似で、動的に組み立てた名前は見えません。項目の key はパッケージ名です。"
+description = "コードが import / require している外部パッケージ（TypeScript / JavaScript / Go）。相対パス、Node.js と Go の標準ライブラリ、自分のモジュールは除きます。TypeScript / JavaScript は構文解析した import 文と require() の中だけを見ます（Go は行の照合による近似）。動的に組み立てた名前は見えません。項目の key はパッケージ名です。"
 
 JS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 
@@ -72,8 +72,20 @@ def observe():
         text = read(path)
         if "import" not in text and "require" not in text:
             continue
+        # 構造を読めたファイルでは、import / export 文と require()・import() を呼ぶ文の行だけを見る
+        # （文字列やテンプレートの中に書かれた import は数えない）。
+        lines_ok = None
+        s = syntax(path)
+        if s != None:
+            lines_ok = {}
+            for st in s.statements:
+                if st.kind == "import" or st.kind == "export" or "require" in st.calls or "import" in st.calls:
+                    for l in range(st.line, st.end + 1):
+                        lines_ok[l] = True
         for i, line in enumerate(text.splitlines()):
             if "from" not in line and "import" not in line and "require" not in line:
+                continue
+            if lines_ok != None and not lines_ok.get(i + 1):
                 continue
             head = line.lstrip()
             if head.startswith("//") or head.startswith("*") or head.startswith("/*"):

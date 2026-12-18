@@ -587,6 +587,19 @@
         else if (o.kind === "table") body.push(tableView(o, key));
         else if (o.kind !== "metric") body.push(rawView(o));
       });
+      const met = model ? M.matches(model).filter((d) => d.columns.some((c) => c.observer === ob.id)) : [];
+      for (const d of met) {
+        body.push(
+          h("h3", { class: "sub" }, "名前で照らし合わせている観測"),
+          h(
+            "p",
+            { class: "note" },
+            d.columns.filter((c) => c.observer !== ob.id).map((c) => c.title).join("、"),
+            `：${d.rows.length} 個の名前のうち ${d.shared} 個が揃っている。`,
+            h("button", { class: "link", onclick: () => go("match", { match: d.id }) }, "並べて見る"),
+          ),
+        );
+      }
       if (keyedFeatures.length) {
         body.push(h("h3", { class: "sub" }, "名前（key）ごとに場所を比べる"), h("div", { class: "chips" }, keyedFeatures.sort((a, b) => b.sites.length - a.sites.length).slice(0, 30).map((f) => chip(f))));
       }
