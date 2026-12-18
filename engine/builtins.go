@@ -46,10 +46,57 @@ func predeclared(ws *Workspace) starlark.StringDict {
 			}
 			return starlark.String(text), nil
 		}),
+		"syntax": starlark.NewBuiltin("syntax", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+			var p string
+			if err := starlark.UnpackPositionalArgs(b.Name(), args, kwargs, 1, &p); err != nil {
+				return nil, err
+			}
+			v, err := ws.Syntax(p)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", b.Name(), err)
+			}
+			return v, nil
+		}),
 		"skip": skipBuiltin,
 		"json": json.Module,
 		"re":   reModule,
 	}
+}
+
+// syntaxValue turns a file's structure into what an observer sees: a frozen
+// struct, so that one observer's calls share it safely.
+func syntaxValue(s *Syntax) starlark.Value {
+	fns := make([]starlark.Value, len(s.Functions))
+	for i, f := range s.Functions {
+		fns[i] = starlarkstruct.FromStringDict(starlarkstruct.Default, starlark.StringDict{
+			"name": starlark.String(f.Name), "kind": starlark.String(f.Kind),
+			"line": starlark.MakeInt(f.Line), "end": starlark.MakeInt(f.End),
+			"parent": starlark.MakeInt(f.Parent), "params": starlark.MakeInt(f.Params),
+		})
+	}
+	stmts := make([]starlark.Value, len(s.Statements))
+	for i, st := range s.Statements {
+		stmts[i] = starlarkstruct.FromStringDict(starlarkstruct.Default, starlark.StringDict{
+			"kind": starlark.String(st.Kind), "line": starlark.MakeInt(st.Line), "end": starlark.MakeInt(st.End),
+			"function": starlark.MakeInt(st.Fn), "parent": starlark.MakeInt(st.Parent), "block": starlark.MakeInt(st.Block),
+			"depth": starlark.MakeInt(st.Depth), "calls": stringList(st.Calls), "assigns": stringList(st.Assigns),
+			"text": starlark.String(st.Text),
+		})
+	}
+	v := starlarkstruct.FromStringDict(starlarkstruct.Default, starlark.StringDict{
+		"lang": starlark.String(s.Lang), "errors": starlark.MakeInt(s.Errors),
+		"functions": starlark.NewList(fns), "statements": starlark.NewList(stmts),
+	})
+	v.Freeze()
+	return v
+}
+
+func stringList(list []string) *starlark.List {
+	out := make([]starlark.Value, len(list))
+	for i, s := range list {
+		out[i] = starlark.String(s)
+	}
+	return starlark.NewList(out)
 }
 
 // re uses Go's RE2 syntax: linear time, no backreferences or lookaround.

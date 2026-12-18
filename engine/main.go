@@ -18,8 +18,8 @@ import (
 // EngineVersion identifies this build. SkillVersion changes whenever the
 // skill text changes, so an installed skill can tell it is out of date.
 const (
-	EngineVersion = "0.3.1"
-	SkillVersion  = 3
+	EngineVersion = "0.4.0"
+	SkillVersion  = 4
 )
 
 //go:embed GUIDE.md
@@ -37,6 +37,9 @@ type Report struct {
 	Files     []File            `json:"files,omitempty"` // with --files: the base of the code map
 	Dirs      map[string]string `json:"dirs"`
 	Observers []Result          `json:"observers"`
+	// Syntax (with --syntax) is the structure of the TypeScript / JavaScript
+	// files: functions and statements, the places observers' items fall in.
+	Syntax json.RawMessage `json:"syntax,omitempty"`
 	// Pending lists the project's own observers that were found but not run
 	// (see observe): they are not part of this report.
 	Pending []Pending `json:"pending,omitempty"`
@@ -52,9 +55,11 @@ func main() {
 }
 
 const usage = `usage:
-  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--project] [--files] [--timeout 10s] [--memory 256]
+  adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--project] [--files] [--syntax] [--timeout 10s] [--memory 256]
                      observe a project and print the observations as JSON
   adhuc guide        print how to write an observer (the observation standard)
+  adhuc syntax FILE  print the structure Adhuc reads from a TypeScript/JavaScript file
+                     (what an observer gets from syntax(path))
   adhuc version      print the engine, standard, and skill versions as JSON
   adhuc skill --cli PATH
                      print the agent skill for this version, calling the CLI at PATH
@@ -77,9 +82,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case childCommand:
 		return child(os.Stdin, stdout)
+	case syntaxCommand:
+		return syntaxChild(os.Stdin, stdout)
 	case "guide":
 		fmt.Fprint(stdout, guide)
 		return 0
+	case "syntax":
+		// What syntax(path) gives an observer for one file.
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "usage: adhuc syntax FILE")
+			return 2
+		}
+		lang := syntaxLanguage(filepath.ToSlash(args[1]))
+		if lang == "" {
+			fmt.Fprintln(stderr, "adhuc: Adhuc reads the structure of TypeScript and JavaScript files only")
+			return 1
+		}
+		src, err := os.ReadFile(args[1])
+		if err != nil {
+			fmt.Fprintln(stderr, "adhuc:", err)
+			return 1
+		}
+		s, err := ParseSyntax(lang, src)
+		if err != nil {
+			fmt.Fprintln(stderr, "adhuc:", err)
+			return 1
+		}
+		return writeJSON(stdout, stderr, s)
 	case "version":
 		return writeJSON(stdout, stderr, map[string]any{"engine": EngineVersion, "standard": StandardVersion, "skill": SkillVersion})
 	case "skill":
@@ -101,6 +130,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		except := fs.String("except", "", "do not run these observers (comma-separated IDs)")
 		project := fs.Bool("project", false, "also run the project's own observers (<root>/.adhuc/observers); pass it only for projects the user has allowed")
 		withFiles := fs.Bool("files", false, "include the visible files and their sizes (for the code map)")
+		withSyntax := fs.Bool("syntax", false, "include the structure of TypeScript / JavaScript files (functions and statements)")
 		timeout := fs.Duration("timeout", DefaultLimits.Timeout, "time limit per observer")
 		memory := fs.Int("memory", DefaultLimits.MemoryMB, "memory limit per observer, in MB")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -110,7 +140,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// What the engine holds is bounded by the output limits (see isolate.go);
 		// this keeps garbage from piling up on top of it.
 		debug.SetMemoryLimit(parentMemoryTarget)
-		report, err := observe(*root, selection{only: idSet(*only), except: idSet(*except), project: *project}, Limits{Timeout: *timeout, MemoryMB: *memory})
+		report, err := observe(*root, selection{only: idSet(*only), except: idSet(*except), project: *project, syntax: *withSyntax}, Limits{Timeout: *timeout, MemoryMB: *memory})
 		if err != nil {
 			fmt.Fprintln(stderr, "adhuc:", err)
 			return 1
@@ -184,6 +214,18 @@ func observe(root string, sel selection, limits Limits) (*Report, error) {
 			return nil, fmt.Errorf("no observer with ID %q", id)
 		}
 	}
+	// The index is read while the observers run: they do not wait for it
+	// (an observer that asks for structure reads the same cache or parses).
+	var syntax json.RawMessage
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if sel.syntax {
+			syntax = runSyntax(ws)
+		}
+	}()
+	results := RunAll(ws, obs, limits)
+	<-done
 	return &Report{
 		Version:   StandardVersion,
 		Engine:    EngineVersion,
@@ -192,7 +234,8 @@ func observe(root string, sel selection, limits Limits) (*Report, error) {
 		Scope:     ws.Scope,
 		Files:     ws.FileList(),
 		Dirs:      dirs,
-		Observers: RunAll(ws, obs, limits),
+		Observers: results,
+		Syntax:    syntax,
 		Pending:   pending,
 	}, nil
 }
@@ -201,6 +244,7 @@ func observe(root string, sel selection, limits Limits) (*Report, error) {
 type selection struct {
 	only, except map[string]bool
 	project      bool
+	syntax       bool // also index the structure
 }
 
 func hasID(obs []Observer, id string) bool {

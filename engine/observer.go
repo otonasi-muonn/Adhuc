@@ -133,7 +133,10 @@ type Result struct {
 	Observations []Observation `json:"observations"`
 	// TooLarge lists files the observer tried to read but could not (over
 	// maxReadBytes): its result does not cover them.
-	TooLarge []string  `json:"tooLarge,omitempty"`
+	TooLarge []string `json:"tooLarge,omitempty"`
+	// Unparsed lists files whose structure syntax() could not read: the
+	// result does not cover their structure.
+	Unparsed []string  `json:"unparsed,omitempty"`
 	Coverage *Coverage `json:"coverage,omitempty"`
 	// PeakMemoryMB is measured by the OS (Windows only; 0 elsewhere).
 	PeakMemoryMB int `json:"peakMemoryMB,omitempty"`
@@ -231,13 +234,14 @@ func Run(ws *Workspace, ob Observer, timeout time.Duration) (res Result) {
 	if s, ok := v.(*skipValue); ok {
 		cov := ws.Coverage()
 		res.Status, res.Reason, res.Coverage = "skipped", s.reason, &cov
+		res.Unparsed = ws.unparsed
 		return res
 	}
 	obs, err := Normalize(v, ws)
 	if err != nil {
 		return fail(err)
 	}
-	res.Status, res.Observations, res.TooLarge = "ok", obs, ws.tooLarge
+	res.Status, res.Observations, res.TooLarge, res.Unparsed = "ok", obs, ws.tooLarge, ws.unparsed
 	cov := ws.Coverage()
 	res.Coverage = &cov
 	return res

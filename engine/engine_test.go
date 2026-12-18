@@ -35,7 +35,7 @@ func project(t *testing.T, files map[string]string) string {
 // Observers run in child processes of this binary; in tests that is the test
 // binary, so it has to answer the child command too.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == childCommand {
+	if len(os.Args) > 1 && (os.Args[1] == childCommand || os.Args[1] == syntaxCommand) {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())
@@ -204,7 +204,7 @@ func TestStandardValidation(t *testing.T) {
 def observe():
     return [
         {"kind": "metric", "label": "n", "value": 2.5, "unit": "x"},
-        {"kind": "items", "unit": "lines", "items": [{"label": "f", "value": i, "path": "src\\a.go", "line": 1} for i in range(2500)]},
+        {"kind": "items", "unit": "lines", "items": [{"label": "f", "value": i, "path": "src\\a.go", "line": 1} for i in range(10010)]},
         {"kind": "items", "items": [{"label": "m"}, {"label": "w", "path": "a.go", "severity": "warning"}]},
     ]
 `)
@@ -213,8 +213,8 @@ def observe():
 	}
 	list := res.Observations[1]
 	items := list["items"].([]any)
-	if len(items) != maxEntries || list["truncated"] != true {
-		t.Errorf("items should be truncated to %d, got %d truncated=%v", maxEntries, len(items), list["truncated"])
+	if len(items) != maxItems || list["truncated"] != true {
+		t.Errorf("items should be truncated to %d, got %d truncated=%v", maxItems, len(items), list["truncated"])
 	}
 	if p := items[0].(map[string]any)["path"]; p != "src/a.go" {
 		t.Errorf("path should be normalized to slashes, got %v", p)

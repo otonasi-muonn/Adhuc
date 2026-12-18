@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"go.starlark.net/starlark"
 )
 
 // maxReadBytes is the largest file read() returns. Larger files read as ""
@@ -51,8 +52,13 @@ type Workspace struct {
 	allowed map[string]bool
 	// What the one observer using this workspace actually looked at.
 	listed   map[string]bool // returned by files()
-	read     map[string]bool // passed to read()
+	read     map[string]bool // passed to read() or syntax()
 	tooLarge []string        // read() could not return them
+	unparsed []string        // syntax() could not return their structure
+	// cache is where parsed structure is kept (only read here; the indexer
+	// writes it), and syntaxes what this observer already asked for.
+	cache    string
+	syntaxes map[string]starlark.Value
 }
 
 func OpenWorkspace(dir string) (*Workspace, error) {
@@ -251,6 +257,40 @@ func (w *Workspace) Read(p string) (string, error) {
 		return "", nil
 	}
 	return string(data), nil
+}
+
+// Syntax returns the structure of a TypeScript / JavaScript file as an
+// observer sees it, or None for a file of another language and for one whose
+// structure cannot be read (too large, or the parse did not finish). Those
+// are recorded, so a result never silently leaves them out.
+func (w *Workspace) Syntax(p string) (starlark.Value, error) {
+	p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
+	if !w.allowed[p] {
+		return nil, fmt.Errorf("%q is not a file in this workspace (use a path returned by files())", p)
+	}
+	if v, ok := w.syntaxes[p]; ok {
+		return v, nil
+	}
+	lang := syntaxLanguage(p)
+	if lang == "" {
+		return starlark.None, nil
+	}
+	w.note(&w.read, []string{p})
+	src, reason := readSource(w, p)
+	var v starlark.Value = starlark.None
+	if reason == "" {
+		if s, _, err := fileSyntax(lang, src, w.cache, false); err == nil {
+			v = syntaxValue(s)
+		}
+	}
+	if v == starlark.None && !contains(w.unparsed, p) {
+		w.unparsed = append(w.unparsed, p)
+	}
+	if w.syntaxes == nil {
+		w.syntaxes = map[string]starlark.Value{}
+	}
+	w.syntaxes[p] = v
+	return v, nil
 }
 
 // Coverage is measured by the engine, not declared by the observer: a result

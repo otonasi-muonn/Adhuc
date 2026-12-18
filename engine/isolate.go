@@ -68,6 +68,7 @@ type job struct {
 	Files    []string `json:"files"`
 	Observer Observer `json:"observer"`
 	Limits   Limits   `json:"limits"`
+	Cache    string   `json:"cache"` // parsed structure, for syntax()
 }
 
 // RunAll runs observers in separate processes and returns results in the
@@ -130,39 +131,77 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 	if ob.Invalid != "" {
 		return fail("%s", ob.Invalid)
 	}
+	out, peak, err := isolate(childCommand, job{Root: ws.Dir, Scope: ws.Scope, Files: ws.files, Observer: ob, Limits: limits, Cache: syntaxCacheDir()}, limits, maxChildOutput)
+	if err != nil {
+		if err == errTimeout {
+			return fail("timed out after %s; the observer was stopped (it was inside a builtin that kept running)", limits.Timeout)
+		}
+		if err == errMemory {
+			return fail("used more than %d MB of memory; the observer was stopped", limits.MemoryMB)
+		}
+		return fail("%v", err)
+	}
+	// The observations were checked against the standard in the child; here
+	// they are only passed on. Decoding them would multiply their size in
+	// memory (measured: 30 results of 15 MB took the engine to 814 MB).
+	var r struct {
+		Result
+		Observations json.RawMessage `json:"observations"`
+	}
+	if err := json.Unmarshal(out, &r); err != nil {
+		return fail("the observer process returned something unreadable: %v", err)
+	}
+	res := r.Result
+	res.Observations, res.raw = nil, r.Observations
+	res.DurationMs = time.Since(start).Milliseconds()
+	res.size = len(out)
+	res.PeakMemoryMB = peak
+	return res
+}
+
+var (
+	errTimeout = errors.New("timed out")
+	errMemory  = errors.New("over the memory limit")
+)
+
+// isolate runs this binary with command in a child process under limits,
+// sends it input as JSON on stdin, and returns what it printed (at most
+// maxOut bytes) and its peak memory in MB (Windows only).
+func isolate(command string, input any, limits Limits, maxOut int) ([]byte, int, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return fail("cannot start the observer process: %v", err)
+		return nil, 0, fmt.Errorf("cannot start the process: %v", err)
 	}
-	input, err := json.Marshal(job{Root: ws.Dir, Scope: ws.Scope, Files: ws.files, Observer: ob, Limits: limits})
+	data, err := json.Marshal(input)
 	if err != nil {
-		return fail("cannot start the observer process: %v", err)
+		return nil, 0, fmt.Errorf("cannot start the process: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limits.Timeout+killGrace)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, childCommand)
+	cmd := exec.CommandContext(ctx, exe, command)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return fail("cannot start the observer process: %v", err)
+		return nil, 0, fmt.Errorf("cannot start the process: %v", err)
 	}
-	stdout := &cappedBuffer{max: maxChildOutput}
+	stdout := &cappedBuffer{max: maxOut}
 	stderr := &headBuffer{max: maxChildStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
-		return fail("cannot start the observer process: %v", err)
+		return nil, 0, fmt.Errorf("cannot start the process: %v", err)
 	}
 	// The child waits for its job on stdin, so it cannot run any observer code
-	// before the cap is in place. The headroom is for the runtime itself; the
-	// watchdog inside the child stops gradual growth at the limit first.
+	// (or read any file) before the cap is in place. The headroom is for the
+	// runtime itself; the watchdog inside the child stops gradual growth at
+	// the limit first.
 	mem, err := capMemory(cmd.Process, uint64(limits.MemoryMB+64)<<20)
 	if err != nil {
 		cmd.Process.Kill()
 		cmd.Wait()
-		return fail("cannot limit the observer's memory: %v", err)
+		return nil, 0, fmt.Errorf("cannot limit the process's memory: %v", err)
 	}
 	defer mem.close()
 	go func() {
-		stdin.Write(input)
+		stdin.Write(data)
 		stdin.Close()
 	}()
 	err = cmd.Wait()
@@ -170,30 +209,15 @@ func runIsolated(ws *Workspace, ob Observer, limits Limits) Result {
 	var exitErr *exec.ExitError
 	switch {
 	case ctx.Err() != nil:
-		return fail("timed out after %s; the observer was stopped (it was inside a builtin that kept running)", limits.Timeout)
+		return nil, 0, errTimeout
 	case errors.As(err, &exitErr) && (exitErr.ExitCode() == exitMemory || strings.Contains(stderr.String(), "out of memory")):
-		return fail("used more than %d MB of memory; the observer was stopped", limits.MemoryMB)
+		return nil, 0, errMemory
 	case stdout.overflow:
-		return fail("produced more than %d MB of output", maxChildOutput>>20)
+		return nil, 0, fmt.Errorf("produced more than %d MB of output", maxOut>>20)
 	case err != nil:
-		return fail("the observer process failed: %v %s", err, lastLines(stderr.String(), 5))
+		return nil, 0, fmt.Errorf("the process failed: %v %s", err, lastLines(stderr.String(), 5))
 	}
-	// The observations were checked against the standard in the child; here
-	// they are only passed on. Decoding them would multiply their size in
-	// memory (measured: 30 results of 15 MB took the engine to 814 MB).
-	var out struct {
-		Result
-		Observations json.RawMessage `json:"observations"`
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
-		return fail("the observer process returned something unreadable: %v", err)
-	}
-	res := out.Result
-	res.Observations, res.raw = nil, out.Observations
-	res.DurationMs = time.Since(start).Milliseconds()
-	res.size = stdout.Len()
-	res.PeakMemoryMB = int(mem.peak() >> 20)
-	return res
+	return stdout.Bytes(), int(mem.peak() >> 20), nil
 }
 
 // child is the observer process: read one job, run it, print one Result.
@@ -210,6 +234,7 @@ func child(stdin io.Reader, stdout io.Writer) int {
 		return 1
 	}
 	defer ws.Close()
+	ws.cache = j.Cache
 	res := Run(ws, j.Observer, j.Limits.Timeout)
 	enc := json.NewEncoder(stdout)
 	enc.SetEscapeHTML(false)
