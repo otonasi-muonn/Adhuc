@@ -68,7 +68,7 @@ Adhuc を開いて再生すると、星が生まれ、変わり、消えてい�
 
 「気になるところ」には、Adhuc がコードを数えて見つけたものが並びます。カードにマウスを載せると、星図でその場所を示します。過去の時点でも使えます。
 
-- **一部だけ違う書き方**：ある特徴がある場所のほとんどに別の特徴も続くのに、続かない場所。たとえば「`ctx.beginPath()` がある場所の多くには、`ctx.stroke()` もあります。18 か所中 14 か所」。
+- **一部だけ違う書き方**：ある特徴がある場所のほとんどに別の特徴も続くのに、続かない場所。たとえば「`ctx.beginPath()` がある場所の多くには、`ctx.stroke()` もあります。18 か所中 16 か所」。
 - **書き方が似ている関数**：呼び出し・代入・構文・観測の結果がよく似た関数の組。
 - **片方にしかない名前**：別々の観測が出した名前を照らし合わせて、片方にしかないもの（例：`package.json` にあるが import されていないパッケージ）。
 
@@ -185,4 +185,4 @@ def observe():
 
 ---
 
-**In English**: Adhuc is a VS Code extension that shows your code as a star map — every function a star, similar functions drawn together — and how it grew: pick any commit of your local Git history to see the map the code formed then, step back and forth, or play the whole history. It never touches your working tree and never uses the network. It also points out what is unlike the rest ("in 14 of 18 places; not here") and what changed since you last looked. Add your own "observers" (small Starlark programs, or just ask your AI agent): they never need to know about each other, because Adhuc places every item on the function and statement it falls in (TypeScript / JavaScript, parsed with tree-sitter in pure Go) and lines items up by name, so a new observer gives existing ones new readings. Observers and the parser run sandboxed, with time, memory and output limits, and a repository's own observers run only after you allow that project. This is a preview; the UI is in Japanese only.
+**In English**: Adhuc is a VS Code extension that shows your code as a star map — every function a star, similar functions drawn together — and how it grew: pick any commit of your local Git history to see the map the code formed then, step back and forth, or play the whole history. It never touches your working tree and never uses the network. It also points out what is unlike the rest ("in 16 of 18 places; not here") and what changed since you last looked. Add your own "observers" (small Starlark programs, or just ask your AI agent): they never need to know about each other, because Adhuc places every item on the function and statement it falls in (TypeScript / JavaScript, parsed with tree-sitter in pure Go) and lines items up by name, so a new observer gives existing ones new readings. Observers and the parser run sandboxed, with time, memory and output limits, and a repository's own observers run only after you allow that project. This is a preview; the UI is in Japanese only.
