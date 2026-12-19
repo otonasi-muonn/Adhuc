@@ -228,6 +228,45 @@ def observe():
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(viewsFile, "utf8")).views, []);
   await until("removed", () => api.snapshot().views.length === 0 && !api.snapshot().viewsError);
 
+  // 6e. The past is read from git and shown apart from the present: the user's
+  //     files, index, HEAD and what they last saw stay as they are, and a past
+  //     file cannot be taken for the file of today.
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", ...args], { cwd: project, encoding: "utf8" });
+  const told: any[] = [];
+  const time = api as unknown as { onTime(f: (msg: any) => void): void };
+  time.onTime((msg) => told.push(msg));
+  const greetFile = path.join(project, "src", "greet.ts");
+  const greetThen = fs.readFileSync(greetFile, "utf8");
+  git("add", "-A");
+  git("commit", "-q", "-m", "最初のコミット");
+  fs.writeFileSync(greetFile, "export function hello() {}\n");
+  git("commit", "-q", "-a", "-m", "hello にする");
+  const listed = await until("the history, once there is a commit", () => told.find((m) => m.type === "history" && m.history.commits.length === 2));
+  const [second, first] = listed.history.commits;
+  assert.deepStrictEqual([second.subject, first.subject], ["hello にする", "最初のコミット"]);
+  await until("how much each commit changed", () => told.some((m) => m.type === "scales" && m.done));
+  fs.writeFileSync(greetFile, "export function unsaved() {}\n");
+  await until("the uncommitted file", () => told.some((m) => m.type === "worktree" && m.uncommitted === 1));
+  const workingState = () => [git("status", "--porcelain=v2", "--branch"), git("ls-files", "--stage"), fs.readFileSync(greetFile, "utf8")].join("\n");
+  const beforePast = workingState();
+  const seenBefore = JSON.stringify(seen.seen().latest);
+  await api.receive({ type: "past", request: 1, commits: [first.id], have: [] }); // pointless as soon as the next one comes
+  await api.receive({ type: "past", request: 2, commits: [second.id, first.id, "f".repeat(40)], have: [] });
+  await until("the past", () => told.some((m) => m.type === "past" && m.request === 2 && m.done));
+  const past = told.filter((m) => m.type === "past" && m.line && m.request === 2).map((m) => JSON.parse(m.line));
+  assert.deepStrictEqual(past.map((s) => s.commit), [second.id, first.id], "in the order asked, and only commits of this history");
+  assert.ok(!told.some((m) => m.type === "past" && m.request === 1 && m.done), "the request that was overtaken is stopped");
+  assert.ok(past[1].files.some((f: any[]) => f[0] === "src/greet.ts") && !past[1].files.some((f: any[]) => f[0].startsWith(".adhuc")));
+  await api.receive({ type: "openPast", commit: first.id, path: "src/greet.ts", line: 2 });
+  const doc = vscode.window.activeTextEditor!.document;
+  assert.strictEqual(doc.uri.scheme, "adhuc-past");
+  assert.match(path.posix.basename(doc.uri.path), /^\[\d{4}-\d{2}-\d{2}\] greet\.ts$/, "the tab says when it is from");
+  assert.strictEqual(doc.getText().replace(/\r\n/g, "\n"), greetThen, "the file as it was");
+  await api.receive({ type: "openPast", commit: "f".repeat(40), path: "src/app.ts" });
+  assert.strictEqual(vscode.window.activeTextEditor!.document.uri.toString(), doc.uri.toString(), "a commit that is not in the history opens nothing");
+  assert.strictEqual(workingState(), beforePast, "the working tree, the index and HEAD are as they were");
+  assert.strictEqual(JSON.stringify(seen.seen().latest), seenBefore, "looking at the past is not looking at the present");
+
   // 7. Setting up AI agents writes the CLI and the skill only once the user
   //    confirms, from the same engine build, and a skill Adhuc did not write is
   //    moved aside, never overwritten in place. (The home directory is a

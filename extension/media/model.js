@@ -165,6 +165,10 @@
     return m;
   }
 
+  // Files that are stars on the map even when nothing was read or said about them.
+  const SOURCE = /\.(go|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|dart|lua|scala|ex|exs|hs|sh|ps1|star|zig|gd|css|scss|html|sql)$/i;
+  const isSource = (path) => SOURCE.test(path);
+
   function topDir(path) {
     const i = path.indexOf("/");
     return i < 0 ? "" : path.slice(0, i);
@@ -791,7 +795,7 @@
     return u.name || `名前のない関数（${u.line} 行目）`;
   }
 
-  const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, REL: { SAME, INSIDE, NEXT, DEEP } };
+  const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, isSource, REL: { SAME, INSIDE, NEXT, DEEP } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.AdhucModel = api;
 })(this);

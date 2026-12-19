@@ -6,16 +6,21 @@
 // The "place <-> nature" slider trades one for the other, so the same code
 // can be seen where it is written and as what it does. Adding an observer
 // adds features, and with them, new likeness: the shape changes.
+//
+// The past is shown in the same sky (see "time" below): a star keeps one
+// place whenever it exists, so what the user sees move through time is the
+// code, not the layout.
 (function (root) {
   "use strict";
   const M = root.AdhucModel;
   const S = root.AdhucSim;
 
-  const SOURCE = /\.(go|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|dart|lua|scala|ex|exs|hs|sh|ps1|star|zig|gd|css|scss|html|sql)$/i;
   const MAX_FUNCTIONS = 2500;
   const ANIMATED_TICKS = 2; // simulation steps per frame while the user watches the map form
   const BIRTH_MS = 900;
   const PULSE_MS = 2400;
+  const FADE_MS = 800; // a star that is gone
+  const STILL = root.matchMedia && root.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const parentDir = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
@@ -45,49 +50,138 @@
       saved: null, // the view before a comparison was framed, to come back to
       pace: Infinity, // simulation steps per frame at most
       bornUntil: 0, // new stars are growing until then
+      hues: new Map(), // directory -> hue, kept while the project is shown
+      sky: null, // while the past is shown: the places of all stars (see enterPast)
+      ghosts: [], // stars of other times: kept clear of, and drawn as dust
+      dying: [], // stars of what was shown before, fading
+      far: 0, // how far the stars reach (eased)
     };
 
     // ---- scene -------------------------------------------------------------
 
     // setModel shows a new report. opts.animate lets the user watch the map
     // take shape (the tour; a first look), instead of settling it first.
+    // opts.past shows the code of another time: { gone, changed } are the
+    // units removed on the way there and the ids of those that changed.
     function setModel(model, opts) {
       const o = opts || {};
+      const now = performance.now();
+      const was = new Map(st.nodes.map((n) => [n.id, n]));
+      const back = !o.past && !!st.sky; // coming back to the present
+      const inTime = !!o.past || back;
       const prevFeats = new Map();
-      if (st.model) for (const u of st.model.units) prevFeats.set(u.id, [...u.feats.keys()].sort().join("\n"));
-      for (const n of st.nodes) st.positions.set(n.id, { x: n.x, y: n.y });
+      if (st.model && !inTime) for (const u of st.model.units) prevFeats.set(u.id, [...u.feats.keys()].sort().join("\n"));
+      if (o.past && !st.sky) enterPast();
+      else if (st.sky) rememberPast();
+      else for (const n of st.nodes) st.positions.set(n.id, { x: n.x, y: n.y });
+      if (back) st.sky = null;
       const update = st.positions.size > 0;
       st.model = model;
       st.neighbours = M.neighbours(model, { k: 5, min: 0.14 });
-      const now = performance.now();
       if (prevFeats.size)
         for (const u of model.units) {
           const before = prevFeats.get(u.id);
           if (before !== undefined && before !== [...u.feats.keys()].sort().join("\n")) st.changed.set(u.id, now);
         }
-      build();
+      if (inTime) st.changed.clear();
+      if (o.past && !STILL) for (const id of o.past.changed || []) if (was.has(id)) st.changed.set(id, now);
+      build((o.past && o.past.gone) || []);
       if (o.place !== undefined) st.place = o.place;
       applyPlace();
+      if (inTime && was.size) {
+        const ids = new Set(st.nodes.map((n) => n.id));
+        const appear = st.nodes.filter((n) => n.type !== "dir" && !n.gone && !was.has(n.id));
+        const spread = Math.min(500, appear.length * 25);
+        if (!STILL) for (const n of appear) n.born = now + S.hash(n.id) * spread;
+        st.bornUntil = now + spread + BIRTH_MS;
+        st.dying = STILL ? [] : [...was.values()].filter((n) => n.type !== "dir" && !n.gone && !ids.has(n.id)).map((n) => ({ x: n.x, y: n.y, r: n.r, hue: n.hue, type: n.type, at: now }));
+      }
+      if (o.past) {
+        // Every star that has a place keeps it; only those seen for the
+        // first time look for one, clear of all the others.
+        hold((n) => placeOf(n.id) && !placeOf(n.id).loose);
+        st.sim.alpha = st.nodes.some((n) => !n.pinned) ? 0.6 : 0;
+        st.sim.opts.alphaDecay = 0.05; // few stars move: settled before the next commit comes
+        // Within a frame: while playing this happens at every commit, and the
+        // rest of the way goes by while the new stars are still being born.
+        const budget = performance.now() + 10;
+        while (!st.sim.done() && performance.now() < budget) st.sim.tick();
+        st.pace = Infinity;
+        st.autofit = false;
+        inSight();
+        return kick();
+      }
       const fresh = st.nodes.filter((n) => !st.positions.has(n.id)).length / Math.max(1, st.nodes.length);
       // New stars are born where they appear.
       // On a first look, they light up one after another.
       const stagger = o.animate && !update ? 700 : 0;
-      if (update || o.animate) for (const n of st.nodes) if (n.type !== "dir" && !st.positions.has(n.id)) n.born = now + S.hash(n.id) * stagger;
-      st.bornUntil = now + stagger + BIRTH_MS;
+      if ((update || o.animate) && !inTime) {
+        for (const n of st.nodes) if (n.type !== "dir" && !st.positions.has(n.id)) n.born = now + S.hash(n.id) * stagger;
+        st.bornUntil = now + stagger + BIRTH_MS;
+      }
       // After a change in the code, the stars whose code did not change hold
       // their place: only new and changed ones move, so what moves is what
       // changed. Moving the slider lets them all go again (setPlace).
       if (fresh <= 0.5) hold((n) => st.positions.has(n.id) && !(n.unit && st.changed.has(n.id)));
-      st.sim.alpha = fresh > 0.5 ? 1 : 0.35;
+      st.sim.alpha = fresh > 0.5 ? 1 : st.nodes.some((n) => !n.pinned) ? 0.35 : 0;
       st.pace = o.animate ? ANIMATED_TICKS : Infinity;
       if (!o.animate) {
         // Settle most of the way before the first frame, then animate the rest.
         const budget = performance.now() + (fresh > 0.5 ? 220 : 40);
         while (!st.sim.done() && performance.now() < budget) st.sim.tick();
       }
-      if (!st.touched) fit(false);
-      st.autofit = !st.touched;
+      if (!st.touched) fit(back);
+      st.autofit = !st.touched && !back;
       kick();
+    }
+
+    // ---- time ----------------------------------------------------------------
+    //
+    // While the past is shown, the present map is the reference: its stars
+    // stay where the user knows them. A star of another time gets a place once
+    // (among the present ones, which it keeps clear of even when they are not
+    // there yet) and has it from then on, whichever way the user travels.
+
+    function enterPast() {
+      const home = new Map();
+      const kin = new Map(); // file name and function -> the one star called that, or null when several are
+      for (const n of st.nodes) {
+        home.set(n.id, { x: n.x, y: n.y, r: n.r, type: n.type, hue: n.hue });
+        if (n.type === "dir") continue;
+        const k = kinOf(n.id);
+        kin.set(k, kin.has(k) ? null : n.id);
+      }
+      st.sky = { home, kin, known: new Map() };
+      st.positions = new Map([...home].map(([id, p]) => [id, { x: p.x, y: p.y }]));
+    }
+
+    function rememberPast() {
+      // One still looking for its place may go on from where it got to.
+      const loose = !st.sim.done();
+      for (const n of st.nodes) if (!st.sky.home.has(n.id)) st.sky.known.set(n.id, { x: n.x, y: n.y, r: n.r, type: n.type, hue: n.hue, loose: loose && !n.pinned });
+    }
+
+    // A file that was moved is found by its name: its stars were here before
+    // the folder was called that.
+    const kinOf = (id) => id.slice(id.lastIndexOf("/", id.indexOf("::")) + 1);
+
+    function placeOf(id) {
+      if (!st.sky) return st.positions.get(id);
+      const p = st.sky.home.get(id) || st.sky.known.get(id);
+      if (p || id.startsWith("dir:")) return p;
+      const k = st.sky.kin.get(kinOf(id));
+      return k && !st.model.unitById.has(k) ? st.sky.home.get(k) : undefined;
+    }
+
+    // The view stays as it is while everything shown is in it.
+    function inSight() {
+      if (st.touched) return;
+      const out = st.nodes.some((n) => {
+        if (n.type === "dir") return false;
+        const s = toScreen(n);
+        return s.x < 12 || s.y < 12 || s.x > st.size.w - 12 || s.y > st.size.h - 12;
+      });
+      if (out) fit(true);
     }
 
     // hold keeps the chosen nodes where they are (a settled layout is not
@@ -120,9 +214,14 @@
       st.selected = st.hover = null;
       st.marks = new Map();
       st.overlay = st.rawOverlay = null;
+      st.hues = new Map();
+      st.sky = null;
+      st.ghosts = [];
+      st.dying = [];
+      st.far = 0;
     }
 
-    function build() {
+    function build(goneUnits) {
       const m = st.model;
       const nodes = [];
       const links = [];
@@ -130,7 +229,7 @@
       const dirs = new Map();
       const add = (n) => {
         n.index = nodes.length;
-        const p = st.positions.get(n.id);
+        const p = placeOf(n.id);
         n.x = p ? p.x : n.x;
         n.y = p ? p.y : n.y;
         n.vx = n.vy = 0;
@@ -145,12 +244,15 @@
       st.hidden = Math.max(0, fns.length - MAX_FUNCTIONS);
       const shown = fns.slice(0, MAX_FUNCTIONS);
       const files = new Set(shown.map((u) => u.path));
-      for (const u of m.units) if (u.kind === "file" && (SOURCE.test(u.path) || u.feats.size || m.files.get(u.path).syntax)) files.add(u.path);
+      for (const u of m.units) if (u.kind === "file" && (M.isSource(u.path) || u.feats.size || m.files.get(u.path).syntax)) files.add(u.path);
       const sorted = [...files].sort();
       const order = new Map(sorted.map((p, i) => [p, i]));
       // Each directory its own hue; the golden angle keeps neighbours apart.
-      const dirList = [...new Set(sorted.map(parentDir))];
-      st.hues = new Map(dirList.map((d, i) => [d, (i * 137.508 + 200) % 360]));
+      // Once given it stays, whatever folders come and go.
+      for (const p of [...sorted, ...goneUnits.map((u) => u.path)]) {
+        const d = parentDir(p);
+        if (!st.hues.has(d)) st.hues.set(d, (st.hues.size * 137.508 + 200) % 360);
+      }
 
       // Directory anchors, placed on a radial tree for a calm start.
       const dirNode = (path) => {
@@ -191,6 +293,22 @@
         const home = (u.parent >= 0 && byUnit.get(u.parent)) || byUnit.get(m.files.get(u.path).unit);
         links.push({ a: n.index, b: home.index, len: home.r + n.r + 8, k: 1, type: "home" });
       }
+      // What was removed on the way here is still shown, as an empty ring.
+      const gone = new Map(); // path of a removed file -> its star
+      const goneStar = (u, at, r) => {
+        const j = S.hash(u.id) * Math.PI * 2;
+        const n = add({ id: "gone:" + u.id, gone: true, type: u.kind === "file" ? "file" : "fn", unit: u, parsed: u.kind === "file" && !!u.stmts.length, r, charge: 1 + r / 4, x: at.x + Math.cos(j) * (12 + r), y: at.y + Math.sin(j) * (12 + r), hue: hue(u.path) });
+        const p = placeOf(u.id);
+        if (p) Object.assign(n, { x: p.x, y: p.y, pinned: true });
+        links.push({ a: n.index, b: at.index, len: at.r + r + 8, k: 1, type: "gone" });
+        return n;
+      };
+      for (const u of goneUnits) if (u.kind === "file") gone.set(u.path, goneStar(u, dirNode(parentDir(u.path)), 3 + Math.min(6, Math.sqrt(u.size) * 0.7)));
+      for (const u of goneUnits) {
+        if (u.kind === "file") continue;
+        const f = m.files.get(u.path);
+        goneStar(u, gone.get(u.path) || (f && byUnit.get(f.unit)) || dirNode(parentDir(u.path)), 2 + Math.sqrt(u.size) * 1.45);
+      }
       // Likeness.
       const seen = new Set();
       st.neighbours.near.forEach((list, a) => {
@@ -209,7 +327,7 @@
       });
       // Directories are named on the map by what they hold.
       for (const n of nodes) {
-        if (n.type === "dir") continue;
+        if (n.type === "dir" || n.gone) continue;
         let d = dirs.get(parentDir(n.unit.path));
         while (d) {
           d.holds = (d.holds || 0) + 1;
@@ -232,7 +350,17 @@
       st.links = links;
       st.byUnit = byUnit;
       st.overlay = onMap(st.rawOverlay);
-      st.sim = S.create(nodes, links, { charge: -26, gravity: 0.012 });
+      st.ghosts = [];
+      if (st.sky) {
+        const here = new Set(nodes.map((n) => n.id));
+        const ghost = (home) => (p, id) => {
+          if (here.has(id) || here.has("gone:" + id)) return;
+          st.ghosts.push({ id, index: nodes.length + st.ghosts.length, x: p.x, y: p.y, vx: 0, vy: 0, r: p.type === "dir" ? 0 : p.r, charge: p.type === "dir" ? 0.6 : 1 + p.r / 5, pinned: true, type: p.type, hue: p.hue, home });
+        };
+        st.sky.home.forEach(ghost(true));
+        st.sky.known.forEach(ghost(false));
+      }
+      st.sim = S.create(nodes.concat(st.ghosts), links, { charge: -26, gravity: 0.012 });
       for (const n of nodes) if (n.type === "dir" && !n.path) n.pinned = true, (n.x = 0), (n.y = 0);
       if (st.selected && !st.nodes.some((n) => n.id === st.selected.id)) st.selected = null;
       else if (st.selected) st.selected = st.nodes.find((n) => n.id === st.selected.id);
@@ -289,9 +417,9 @@
       for (const [id, t] of st.changed) if (now - t >= PULSE_MS) st.changed.delete(id);
       draw();
       // When the layout comes to rest, frame it, unless the user moved the view.
-      if (st.wasBusy && !busy && !st.touched) fit(true);
+      if (st.wasBusy && !busy && !st.touched) st.sky ? inSight() : fit(true);
       st.wasBusy = busy;
-      if (busy || st.changed.size || now < st.bornUntil) kick();
+      if (busy || st.changed.size || st.dying.length || now < st.bornUntil || st.reaching) kick();
     }
 
     function resize() {
@@ -321,6 +449,10 @@
         warning: v("--vscode-charts-orange", "#d18616"),
         error: v("--vscode-charts-red", "#f14c4c"),
         focus: v("--vscode-focusBorder", "#007fd4"),
+        // The colours git changes have everywhere else in VS Code.
+        added: v("--vscode-gitDecoration-addedResourceForeground", light ? "#587c0c" : "#81b88b"),
+        modified: v("--vscode-gitDecoration-modifiedResourceForeground", light ? "#895503" : "#e2c08d"),
+        removed: v("--vscode-gitDecoration-deletedResourceForeground", light ? "#ad0707" : "#c74e39"),
       };
     }
 
@@ -365,11 +497,14 @@
       // as the farthest star.
       const o = toScreen(st.nodes[0] || { x: 0, y: 0 });
       let far = 0;
-      for (const n of st.nodes) far = Math.max(far, Math.hypot(n.x, n.y) + n.r);
+      for (const n of st.nodes) if (n.type !== "dir" && !n.gone) far = Math.max(far, Math.hypot(n.x, n.y) + n.r);
+      // In time, the chart grows and shrinks with what is in it.
+      st.reaching = !STILL && st.far > 0 && Math.abs(far - st.far) > 1;
+      st.far = st.reaching ? st.far + (far - st.far) * 0.12 : far;
       ctx.save();
       ctx.strokeStyle = c.muted;
       ctx.lineWidth = 1;
-      const R = (far + 30) * view.k * 1.0;
+      const R = (st.far + 30) * view.k;
       for (let i = 1; i <= 7; i++) {
         ctx.globalAlpha = 0.05 + (i % 3 === 0 ? 0.04 : 0);
         ctx.beginPath();
@@ -392,14 +527,24 @@
       ctx.scale(view.k, view.k);
       const px = 1 / view.k;
 
+      // Dust: the stars of today that are not there at this time.
+      for (const n of st.ghosts) {
+        if (!n.home || n.type === "dir") continue;
+        ctx.globalAlpha = c.light ? 0.3 : 0.22;
+        ctx.fillStyle = color(n.hue, 60, 1, c);
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, Math.max(0.9 * px, n.r * 0.14), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       // Threads: the directory tree and each function's home.
       ctx.lineWidth = px;
       for (const l of st.links) {
-        if (l.type === "like") continue;
+        if (l.type === "like" || l.type === "gone") continue;
         const a = st.nodes[l.a], b = st.nodes[l.b];
         const alpha = l.type === "tree" ? 0.06 + (1 - t) * 0.12 : 0.04 + (1 - t) * 0.1;
         ctx.strokeStyle = l.type === "tree" ? c.muted : color(b.hue === undefined ? a.hue : b.hue, 60, 1, c);
-        ctx.globalAlpha = focus ? alpha * 0.4 : alpha;
+        ctx.globalAlpha = (focus ? alpha * 0.4 : alpha) * Math.min(growth(a, now), growth(b, now));
         line(a, b);
       }
       // Likeness: brighter as nature takes over.
@@ -408,7 +553,7 @@
         const a = st.nodes[l.a], b = st.nodes[l.b];
         const on = st.selected && (a === st.selected || b === st.selected);
         ctx.strokeStyle = on ? c.fg : color(a.hue, 70, 1, c);
-        ctx.globalAlpha = on ? 0.7 : (0.08 + t * 0.5) * Math.min(1, l.s * 1.5) * (focus ? 0.4 : 1);
+        ctx.globalAlpha = on ? 0.7 : (0.08 + t * 0.5) * Math.min(1, l.s * 1.5) * (focus ? 0.4 : 1) * Math.min(growth(a, now), growth(b, now));
         ctx.lineWidth = on ? 1.5 * px : px;
         line(a, b);
       }
@@ -434,20 +579,43 @@
 
       // Stars.
       ctx.globalCompositeOperation = c.light ? "source-over" : "lighter";
+      st.dying = st.dying.filter((n) => now - n.at < FADE_MS);
+      for (const n of st.dying) {
+        const p = (now - n.at) / FADE_MS;
+        const glow = n.r * 3.2 * (1 + p * 0.8);
+        ctx.globalAlpha = (c.light ? 0.5 : 0.85) * (1 - p) * (1 - p);
+        ctx.drawImage(sprite(n.hue, c), n.x - glow, n.y - glow, glow * 2, glow * 2);
+      }
+      // Next to what changed, what did not glows less. In the past always, so
+      // that the sky does not flicker while it plays.
+      const calm = st.sky || st.marks.size ? 0.55 : 1;
       for (const n of st.nodes) {
-        if (n.type !== "fn") continue;
+        if (n.type !== "fn" || n.gone) continue;
         const emph = focus ? focus.get(n.unit.index) : undefined;
         const dim = focus && emph === undefined;
         const g = sprite(emphHue(n, emph, ov), c);
         const b = growth(n, now);
         // A star being born flares a little before it settles.
         const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0)) * (b < 1 ? b * (1 + (1 - b) * 1.6) : 1);
-        ctx.globalAlpha = (dim ? 0.18 : c.light ? 0.5 : 0.85) * b;
+        ctx.globalAlpha = (dim ? 0.18 : (c.light ? 0.5 : 0.85) * (emph || st.marks.has(n.unit.index) ? 1 : calm)) * b;
         ctx.drawImage(g, n.x - glow, n.y - glow, glow * 2, glow * 2);
       }
       ctx.globalCompositeOperation = "source-over";
       for (const n of st.nodes) {
         if (n.type === "dir") continue;
+        if (n.gone) {
+          ctx.globalAlpha = focus ? 0.25 : 0.8;
+          ctx.strokeStyle = c.removed;
+          ctx.lineWidth = 1.2 * px;
+          const r = Math.max(3 * px, n.r * 0.6);
+          ctx.beginPath();
+          if (n.type === "file" && !n.parsed) diamond(n.x, n.y, r);
+          else ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+          ctx.moveTo(n.x - r * 1.35, n.y + r * 1.35);
+          ctx.lineTo(n.x + r * 1.35, n.y - r * 1.35);
+          ctx.stroke();
+          continue;
+        }
         const emph = focus ? focus.get(n.unit.index) : undefined;
         const dim = focus && emph === undefined;
         const b = growth(n, now);
@@ -459,6 +627,7 @@
           if (n.parsed) ctx.arc(n.x, n.y, n.r * b, 0, Math.PI * 2);
           else diamond(n.x, n.y, n.r * b);
           ctx.stroke();
+          ring(n, dim, b, c, px);
           continue;
         }
         const core = Math.max(1.2 * px, n.r * 0.42) * b;
@@ -477,21 +646,11 @@
             ctx.stroke();
           }
         }
-        const mark = st.marks.get(n.unit.index);
-        if (mark && !dim) {
-          ctx.strokeStyle = c.accent;
-          ctx.globalAlpha = 0.75;
-          ctx.lineWidth = 1.2 * px;
-          ctx.setLineDash(mark === "new" ? [] : [2.5 * px, 2.5 * px]);
-          ctx.beginPath();
-          ctx.arc(n.x, n.y, n.r + 3 * px, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
+        ring(n, dim, b, c, px);
         const changed = st.changed.get(n.id);
         if (changed) {
           const p = Math.min(1, (now - changed) / PULSE_MS);
-          ctx.strokeStyle = c.accent;
+          ctx.strokeStyle = st.sky ? c.modified : c.accent;
           ctx.globalAlpha = 1 - p;
           ctx.lineWidth = 1.5 * px;
           ctx.beginPath();
@@ -531,6 +690,24 @@
       ctx.globalAlpha = 1;
       ctx.restore();
       labels(c, focus);
+    }
+
+    // ring marks a star as new (solid) or changed (dashed), against whatever
+    // the map is being compared with.
+    function ring(n, dim, b, c, px) {
+      const mark = st.marks.get(n.unit.index);
+      if (!mark || dim) return;
+      ctx.strokeStyle = mark === "new" ? c.added : c.modified;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r + 3.5 * px, 0, Math.PI * 2);
+      ctx.globalAlpha = 0.22 * b;
+      ctx.lineWidth = 6 * px;
+      ctx.stroke();
+      ctx.globalAlpha = b;
+      ctx.lineWidth = 1.6 * px;
+      ctx.setLineDash(mark === "new" ? [] : [2.5 * px, 2.5 * px]);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
 
     // growth: 0 to 1 while a new star is born, then 1.
@@ -585,13 +762,14 @@
       const want = [];
       const now = performance.now();
       for (const n of st.nodes) {
-        if (n.type === "dir" || (n.born && n.born > now)) continue;
+        if (n.type === "dir" || (n.gone && n !== st.hover) || (n.born && n.born > now)) continue;
         const s = toScreen(n);
         if (s.x < -50 || s.y < -20 || s.x > st.size.w + 50 || s.y > st.size.h + 20) continue;
         // A few highlighted places are all named; many (the changes since
         // the last visit) go first but give way where names would overlap.
-        const lit = focus && focus.has(n.unit.index);
-        const special = n === st.selected || n === st.hover || (lit && focus.size <= 12);
+        const lit = focus ? focus.has(n.unit.index) && !n.gone : st.marks.size && st.marks.size <= 16 && st.marks.has(n.unit.index);
+        const special = n === st.selected || n === st.hover || (lit && focus && focus.size <= 12);
+        if (!special && n.type === "fn" && !n.unit.name) continue; // nothing to call it by
         const rank = special ? 1e9 : lit ? 1e7 + n.r : n.landmark && !focus ? 1e6 + n.r : n.type === "file" ? n.r * view.k * 0.5 - 2 : n.r * view.k;
         if (!special && rank < (n.type === "file" ? 8 : 9)) continue;
         want.push({ n, s, rank, special });
@@ -631,11 +809,12 @@
         return placed.some((b) => b.x0 < box.x1 && box.x0 < b.x1 && b.y0 < box.y1 && box.y0 < b.y1);
       }
       function place({ n, s, special }) {
-        const text = n.type === "file" ? n.unit.path.split("/").pop() : M.unitLabel(n.unit);
+        const full = n.type === "file" ? n.unit.path.split("/").pop() : M.unitLabel(n.unit);
+        const text = special || full.length <= 28 ? full : full.slice(0, 27) + "…";
         const size = special ? 12 : n.type === "file" ? 10 : 11;
         ctx.font = `${n.type === "file" ? "" : "500 "}${size}px ${font}`;
         const tw = ctx.measureText(text).width;
-        const x = s.x + n.r * view.k + 5;
+        const x = s.x + n.r * view.k + (st.marks.has(n.unit.index) ? 9 : 5); // clear of its ring
         let y = s.y;
         let box = { x0: x - 2, y0: y - 7, x1: x + tw + 2, y1: y + 7 };
         // Names that must show move aside instead of hiding.
@@ -654,9 +833,11 @@
     // ---- fitting, hit testing, input -----------------------------------------
 
     // fit frames all stars, or only some (a comparison's places). Framing
-    // only some is a choice the settling layout must not undo.
+    // only some is a choice the settling layout must not undo. While the past
+    // is shown, "all" includes the stars of today: the frame stays the same
+    // however many stars there are at a time.
     function fit(animate, follow, only) {
-      const pts = only || st.nodes.filter((n) => n.type !== "dir");
+      const pts = only || st.nodes.concat(st.ghosts.filter((n) => n.home)).filter((n) => n.type !== "dir");
       if (!pts.length) return;
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (const n of pts) {
@@ -722,6 +903,12 @@
       else fit(true);
     }
 
+    function showAll() {
+      st.saved = null;
+      fit(true);
+      hooks.moved(false);
+    }
+
     function at(ev) {
       const rect = canvas.getBoundingClientRect();
       const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
@@ -742,7 +929,10 @@
     canvas.addEventListener("mousemove", (ev) => {
       if (st.dragging) {
         const dx = ev.clientX - st.dragging.x, dy = ev.clientY - st.dragging.y;
-        if (Math.abs(dx) + Math.abs(dy) > 2) st.dragging.moved = true;
+        if (Math.abs(dx) + Math.abs(dy) > 2 && !st.dragging.moved) {
+          st.dragging.moved = true;
+          hooks.moved(true);
+        }
         view.x = st.dragging.vx + dx;
         view.y = st.dragging.vy + dy;
         kick();
@@ -752,9 +942,9 @@
       if (n !== st.hover) {
         st.hover = n;
         canvas.style.cursor = n ? "pointer" : "grab";
-        hooks.hover(n ? n.unit : null, ev);
+        hooks.hover(n ? n.unit : null, ev, !!n && n.gone);
         kick();
-      } else if (n) hooks.hover(n.unit, ev);
+      } else if (n) hooks.hover(n.unit, ev, n.gone);
     });
     canvas.addEventListener("mouseleave", () => {
       st.hover = null;
@@ -773,20 +963,21 @@
       if (d && !d.moved && ev.target === canvas) {
         const n = at(ev);
         st.selected = n;
-        hooks.select(n ? n.unit : null);
+        hooks.select(n ? n.unit : null, !!n && n.gone);
         kick();
       }
     });
     canvas.addEventListener("dblclick", (ev) => {
       const n = at(ev);
-      if (n) hooks.open(n.unit);
-      else fit(true);
+      if (n) hooks.open(n.unit, n.gone);
+      else showAll();
     });
     canvas.addEventListener(
       "wheel",
       (ev) => {
         ev.preventDefault();
         st.touched = true;
+        hooks.moved(true);
         const rect = canvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left - st.size.w / 2, my = ev.clientY - rect.top - st.size.h / 2;
         const k = Math.min(12, Math.max(0.03, view.k * Math.exp(-ev.deltaY * 0.0015)));
@@ -849,7 +1040,7 @@
       kick();
     }
 
-    return { setModel, reset, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: () => ((st.saved = null), fit(true)), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
+    return { setModel, reset, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: showAll, resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
   }
 
   // sigil draws a site's make-up: one spoke per column, solid when the

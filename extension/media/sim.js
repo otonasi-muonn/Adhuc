@@ -193,7 +193,7 @@
       (grid.get(key) || grid.set(key, []).get(key)).push(n);
     }
     for (const n of nodes) {
-      if (!n.r) continue;
+      if (!n.r || n.pinned) continue; // (only n itself is pushed here)
       const gx = Math.floor(n.x / size), gy = Math.floor(n.y / size);
       for (let i = -1; i <= 1; i++)
         for (let j = -1; j <= 1; j++) {
@@ -213,10 +213,8 @@
             const d = Math.sqrt(d2);
             const push = ((min - d) / d) * strength * 0.5;
             const wn = m.r * m.r / (n.r * n.r + m.r * m.r);
-            if (!n.pinned) {
-              n.vx += dx * push * wn;
-              n.vy += dy * push * wn;
-            }
+            n.vx += dx * push * wn;
+            n.vy += dy * push * wn;
           }
         }
     }

@@ -27,7 +27,7 @@ const ALLOWED = [
   /^LICENSE$/,
   /^THIRD_PARTY_NOTICES\.txt$/,
   /^images\/icon\.png$/,
-  /^media\/(main|model|sim|map)\.js$/,
+  /^media\/(main|model|sim|map|past|timeline)\.js$/,
   /^media\/main\.css$/,
   /^media\/tour\.txt$/,
   /^out\/(extension|tour)\.js$/,

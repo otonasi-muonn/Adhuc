@@ -21,7 +21,7 @@
   (async () => {
     const [a, b] = await Promise.all([params.get("a"), params.get("b")].map((u) => fetch(u).then((r) => r.json())));
     const canvas = document.getElementById("c");
-    const map = window.AdhucMap.createMap(canvas, { hover() {}, select() {}, open() {} });
+    const map = window.AdhucMap.createMap(canvas, { hover() {}, select() {}, open() {}, moved() {} });
     const ma = AdhucModel.build(a);
     map.setModel(ma, { place: Number(params.get("place") || 0.5) });
     await sleep(Number(params.get("settle") || 6000));

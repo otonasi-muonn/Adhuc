@@ -1,4 +1,4 @@
-import { execFile } from "child_process";
+import { ChildProcess, execFile, spawn } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -52,7 +52,6 @@ interface ViewState {
   project?: { permission: Permission | "undecided"; trusted: boolean };
   views: View[];
   viewsError?: string;
-  guide?: boolean; // show the map's key: the user has not closed it yet
 }
 
 // A saved way of looking: the places a feature occurs, compared. Views are
@@ -319,6 +318,9 @@ export function activate(ctx: vscode.ExtensionContext) {
       viewsSignature = viewsStamp();
       reloadViews();
     }
+    if (panel && historyWatch && fileStamp(historyWatch) !== historyStamp) {
+      loadHistory(); // a commit, a pull, another branch
+    }
   }, OBSERVER_POLL_MS);
   ctx.subscriptions.push({ dispose: () => clearInterval(poll) });
 
@@ -344,6 +346,7 @@ export function activate(ctx: vscode.ExtensionContext) {
       }
     }),
     vscode.workspace.registerTextDocumentContentProvider(TOUR_SCHEME, { provideTextDocumentContent: tourFile }),
+    vscode.workspace.registerTextDocumentContentProvider(PAST_SCHEME, { provideTextDocumentContent: pastFile }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => refresh(false)),
   );
 
@@ -354,12 +357,13 @@ export function activate(ctx: vscode.ExtensionContext) {
     ctx.globalState.update("adhuc.welcomed", true);
     openPanel();
   }
-  // For the integration test: the current state, and the way in for what
-  // the webview sends.
-  return { snapshot: (): ViewState => state, receive: onMessage, seen: () => ({ baseline, latest: loadSeen(), file: seenPath() }) };
+  // For the integration test: the current state, the way in for what the
+  // webview sends, and what it is sent about the past.
+  return { snapshot: (): ViewState => state, receive: onMessage, seen: () => ({ baseline, latest: loadSeen(), file: seenPath() }), onTime: (f: (msg: TimeMessage) => void) => (timeListener = f) };
 }
 
 export function deactivate() {
+  stopReadingPast();
   if (seenWrite) {
     writeSeen();
   }
@@ -502,8 +506,8 @@ async function refresh(manual: boolean) {
       project: { permission: decided ?? "undecided", trusted: vscode.workspace.isTrusted },
       views: views.views,
       viewsError: views.error,
-      guide: !context.globalState.get("adhuc.guideSeen"),
     });
+    countUncommitted();
     if (report.pending?.length && !decided && vscode.workspace.isTrusted && !askedThisSession) {
       askPermission(report.pending);
     }
@@ -649,12 +653,15 @@ function openPanel() {
 <script nonce="${nonce}" src="${asset("model.js")}"></script>
 <script nonce="${nonce}" src="${asset("sim.js")}"></script>
 <script nonce="${nonce}" src="${asset("map.js")}"></script>
+<script nonce="${nonce}" src="${asset("past.js")}"></script>
+<script nonce="${nonce}" src="${asset("timeline.js")}"></script>
 <script nonce="${nonce}" src="${asset("main.js")}"></script>
 </body>
 </html>`;
   panel.webview.onDidReceiveMessage(onMessage);
   panel.onDidDispose(() => {
     panel = undefined;
+    stopReadingPast();
     // The structure is only for the panel; let it go until the panel opens again.
     if (state.report?.syntax !== undefined) {
       state = { ...state, report: { ...state.report, syntax: undefined } };
@@ -666,7 +673,7 @@ function openPanel() {
   }
 }
 
-async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown; stage?: number }) {
+async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown; stage?: number; request?: number; commit?: string; commits?: unknown; have?: unknown }) {
   switch (msg.type) {
     case "ready":
       postedGeneration = -1;
@@ -676,6 +683,15 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
         panel?.webview.postMessage({ type: "startTour" });
       }
       tourAsked = false;
+      loadHistory();
+      break;
+    case "past":
+      readPast(Number(msg.request), strings(msg.commits), strings(msg.have));
+      break;
+    case "openPast":
+      if (msg.commit && commitTimes.has(msg.commit) && msg.path) {
+        await showReadOnly(pastUri(msg.commit, msg.path), msg.line);
+      }
       break;
     case "seen":
       if (msg.snapshot && typeof msg.snapshot === "object") {
@@ -687,24 +703,16 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
     case "markSeen":
       beginVisit();
       break;
-    case "guideSeen":
-      await context.globalState.update("adhuc.guideSeen", true);
-      state = { ...state, guide: false };
-      break;
     case "tour":
       postTour();
       break;
     case "tourShown":
       // Shown once by itself; after that, only when asked for.
       await context.globalState.update("adhuc.tourSeen", true);
-      await context.globalState.update("adhuc.guideSeen", true);
-      state = { ...state, guide: false };
       break;
     case "openTourFile":
       if (typeof msg.stage === "number" && msg.path && tourStages()[msg.stage]?.files[msg.path] !== undefined) {
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.from({ scheme: TOUR_SCHEME, path: `/${msg.stage + 1}/${msg.path}` }));
-        const line = Math.max(0, (msg.line ?? 1) - 1);
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preview: true, selection: new vscode.Range(line, 0, line, 0) });
+        await showReadOnly(vscode.Uri.from({ scheme: TOUR_SCHEME, path: `/${msg.stage + 1}/${msg.path}` }), msg.line);
       }
       break;
     case "refresh":
@@ -729,7 +737,7 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
         const line = Math.max(0, (msg.line ?? 1) - 1);
         const doc = await vscode.workspace.openTextDocument(file);
         await vscode.window.showTextDocument(doc, {
-          viewColumn: vscode.ViewColumn.One,
+          viewColumn: besideMap(),
           selection: new vscode.Range(line, 0, line, 0),
         });
       }
@@ -761,11 +769,209 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
       // Only files the engine itself reported as observers may be opened.
       const known = [...(state.report?.observers ?? []), ...(state.report?.pending ?? [])].some((o) => o.path && o.path === msg.path);
       if (known && msg.path) {
-        await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: vscode.ViewColumn.One });
+        await vscode.window.showTextDocument(vscode.Uri.file(msg.path), { viewColumn: besideMap() });
       }
       break;
     }
   }
+}
+
+// showReadOnly opens a document Adhuc provides: one that is not a file, so it
+// cannot be mistaken for the file of today, nor edited.
+async function showReadOnly(uri: vscode.Uri, at?: number) {
+  const doc = await vscode.workspace.openTextDocument(uri);
+  const line = Math.max(0, (at ?? 1) - 1);
+  await vscode.window.showTextDocument(doc, { viewColumn: besideMap(), preview: true, selection: new vscode.Range(line, 0, line, 0) });
+}
+
+// Code opens next to the map, not over it.
+function besideMap(): vscode.ViewColumn {
+  return panel?.viewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Two : vscode.ViewColumn.One;
+}
+
+// ---- the project's past ------------------------------------------------------------
+//
+// The engine reads the local git repository (engine/history.go) and prints one
+// line per answer; they are handed to the page as they come. It is started for
+// each request and stopped when a newer one makes it pointless, so nothing runs
+// while the user only looks. The history is read once the panel is open, and
+// again when HEAD moves.
+
+type TimeMessage =
+  | { type: "history"; history: { none?: string; commits: { id: string; time: number; subject: string }[]; truncated?: boolean; shallow?: boolean; watch?: string } }
+  | { type: "scales"; scales: unknown[]; done: boolean }
+  | { type: "worktree"; uncommitted: number | null }
+  | { type: "past"; request: number; line?: string; done?: boolean; error?: string };
+
+const PAST_SCHEME = "adhuc-past";
+const SCALES_EVERY_MS = 200;
+const commitTimes = new Map<string, number>(); // the commits the engine listed: no others are asked for
+let historyRun: ChildProcess | undefined;
+let pastRun: ChildProcess | undefined;
+let pastTimer: NodeJS.Timeout | undefined;
+let pastAsked = 0;
+let historyWatch: string | undefined; // git writes it when HEAD moves
+let historyStamp = "";
+let statusRun = 0;
+let timeListener: ((msg: TimeMessage) => void) | undefined;
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+function fileStamp(file: string): string {
+  try {
+    const st = fs.statSync(file, { throwIfNoEntry: false });
+    return st ? `${st.mtimeMs}:${st.size}` : "-";
+  } catch {
+    return "-";
+  }
+}
+
+function postTime(msg: TimeMessage) {
+  panel?.webview.postMessage(msg);
+  timeListener?.(msg);
+}
+
+// engineLines runs the engine and hands over its output line by line. After
+// the process is stopped, nothing more is heard of it.
+function engineLines(args: string[], input: string | undefined, onLine: (line: string) => void, onEnd: (error?: string) => void): ChildProcess {
+  const child = spawn(enginePath(), args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  let rest: string[] = []; // a line can be megabytes, in many chunks
+  let errors = "";
+  let ended = false;
+  const end = (error?: string) => {
+    if (!ended && !child.killed) {
+      ended = true;
+      onEnd(error);
+    }
+  };
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    if (child.killed) {
+      return;
+    }
+    const lines = chunk.split("\n");
+    for (const line of lines.slice(0, -1)) {
+      onLine(rest.join("") + line);
+      rest = [];
+    }
+    rest.push(lines[lines.length - 1]);
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (errors = (errors + chunk).slice(0, 4000)));
+  child.stdin.on("error", () => undefined); // stopped before it read everything
+  child.stdin.end(input ?? "");
+  child.on("error", (e) => end(e.message));
+  child.on("close", (code) => end(code ? errors.trim().replace(/^adhuc: /, "") || `exit ${code}` : undefined));
+  return child;
+}
+
+function stopReadingPast() {
+  historyRun?.kill();
+  pastRun?.kill();
+  clearTimeout(pastTimer);
+  historyRun = pastRun = pastTimer = undefined;
+}
+
+function loadHistory() {
+  const root = workspaceRoot();
+  if (!panel || !root) {
+    return;
+  }
+  historyRun?.kill();
+  let listed = false;
+  let scales: unknown[] = [];
+  let sent = Date.now();
+  const flush = (done: boolean) => {
+    postTime({ type: "scales", scales, done });
+    scales = [];
+    sent = Date.now();
+  };
+  historyRun = engineLines(
+    ["history", "--root", root],
+    undefined,
+    (line) => {
+      const data = JSON.parse(line);
+      if (listed) {
+        scales.push(data);
+        if (Date.now() - sent > SCALES_EVERY_MS) {
+          flush(false);
+        }
+        return;
+      }
+      listed = true;
+      historyWatch = data.watch;
+      historyStamp = historyWatch ? fileStamp(historyWatch) : "";
+      commitTimes.clear();
+      for (const c of data.commits) {
+        commitTimes.set(c.id, c.time);
+      }
+      postTime({ type: "history", history: data });
+    },
+    (error) => (listed ? flush(true) : postTime({ type: "history", history: { none: error || "git を実行できませんでした", commits: [] } })),
+  );
+  countUncommitted();
+}
+
+// git status can run programs a repository's configuration names, so it is
+// asked only in folders the user trusts.
+async function countUncommitted() {
+  const root = workspaceRoot();
+  const run = ++statusRun;
+  if (!panel || !root || !vscode.workspace.isTrusted) {
+    return;
+  }
+  let uncommitted: number | null = null;
+  try {
+    uncommitted = JSON.parse(await engine(["history", "--root", root, "--status"])).uncommitted;
+  } catch {
+    // not a git repository, or no git: there is nothing to say
+  }
+  if (run === statusRun) {
+    postTime({ type: "worktree", uncommitted });
+  }
+}
+
+// readPast answers one request of the page; the one before it, if it is still
+// being read, is no longer wanted. While the user drags through the history,
+// requests follow each other faster than a process starts: those wait a moment.
+function readPast(request: number, commits: string[], have: string[]) {
+  const root = workspaceRoot();
+  pastRun?.kill();
+  clearTimeout(pastTimer);
+  const ids = commits.filter((id) => commitTimes.has(id)).slice(0, 64);
+  if (!root || !ids.length) {
+    postTime({ type: "past", request, done: true, error: "履歴にないコミットです" });
+    return;
+  }
+  const hurried = Date.now() - pastAsked < 150;
+  pastAsked = Date.now();
+  pastTimer = setTimeout(
+    () => {
+      pastRun = engineLines(
+        ["history", "--root", root, "--at", ids.join(","), "--have", "-"],
+        have.join("\n"),
+        (line) => postTime({ type: "past", request, line }),
+        (error) => postTime({ type: "past", request, done: true, error }),
+      );
+    },
+    hurried ? 60 : 0,
+  );
+}
+
+// A past file says when it is from in its name, which is all a tab shows.
+const PAST_NAME = /^\[\d{4}-\d{2}-\d{2}\] /;
+
+function pastUri(commit: string, file: string): vscode.Uri {
+  const t = new Date((commitTimes.get(commit) ?? 0) * 1000);
+  const day = [t.getFullYear(), t.getMonth() + 1, t.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+  return vscode.Uri.from({ scheme: PAST_SCHEME, path: path.posix.join("/", commit.slice(0, 7), path.posix.dirname(file), `[${day}] ${path.posix.basename(file)}`), query: commit });
+}
+
+async function pastFile(uri: vscode.Uri): Promise<string> {
+  const root = workspaceRoot();
+  const file = path.posix.join(path.posix.dirname(uri.path).split("/").slice(2).join("/"), path.posix.basename(uri.path).replace(PAST_NAME, ""));
+  if (!root || !/^[0-9a-f]{40,64}$/.test(uri.query)) {
+    return "";
+  }
+  return engine(["history", "--root", root, "--at", uri.query, "--show", file]);
 }
 
 // ---- the tour -------------------------------------------------------------------
@@ -781,6 +987,7 @@ let tourAsked = false;
 let tourReports: Promise<unknown[]> | undefined;
 
 function firstTime(): boolean {
+  // (Earlier versions kept "guideSeen" when the map's key was closed.)
   return !context.globalState.get("adhuc.tourSeen") && !context.globalState.get("adhuc.guideSeen");
 }
 
@@ -886,7 +1093,7 @@ function reloadViews() {
 // ---- adding an observer from Adhuc ------------------------------------------
 //
 // Adhuc has no AI of its own. "+" turns what the user wants to see into a
-// placeholder observer (it appears on the shelf at once, as "not applicable
+// placeholder observer (it is listed at once, as "not applicable
 // yet") and a request on the clipboard for whatever agent the user works with.
 // Agents can equally add observers straight from a conversation (see the skill).
 
@@ -969,7 +1176,7 @@ async function newObserver() {
   const installed = agentTargets().some((t) => t.state === "installed" || t.state === "outdated");
   const actions = installed ? ["雛形を開く"] : ["AI エージェントの設定", "雛形を開く"];
   const choice = await vscode.window.showInformationMessage(
-    "Adhuc: 依頼文をクリップボードにコピーしました。普段使っている AI エージェントに貼り付けてください。観測が書かれると、棚に自動で現れます。",
+    "Adhuc: 依頼文をクリップボードにコピーしました。普段使っている AI エージェントに貼り付けてください。観測が書かれると、Adhuc の「観測」に自動で現れます。",
     ...actions,
   );
   if (choice === "雛形を開く") {
