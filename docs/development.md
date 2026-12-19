@@ -9,19 +9,22 @@
 | `engine/` | Go 製の実行基盤（`adhuc` CLI）。Starlark の観測プログラムを観測ごとの子プロセスで実行し、共通規格（JSON）で結果を出す |
 | `engine/syntax.go`・`engine/index.go` | TypeScript / JavaScript の構造（関数と文）を読む。tree-sitter（gotreesitter）の構文木を、ブロック・順序・入れ子・呼び出し・代入に絞る。索引は隔離されたプロセスで作り、内容ごとに保存する |
 | `engine/observers/` | 最初から入っている観測。利用者が追加するものと同じ仕組み |
-| `engine/GUIDE.md` | 観測プログラムの書き方と共通規格 v1（`adhuc guide` で表示） |
+| `engine/GUIDE.md` | 観測プログラムの書き方と共通規格 v2（`adhuc guide` で表示）。AI エージェントが読む仕様でもある |
 | `engine/SKILL.md` | AI エージェント向けのスキル（`adhuc skill`）。CLI と同じビルドから生成される |
 | `extension/` | VS Code 拡張。星図・気付き・比較・棚、問題パネル、実行の許可、保存した見方、AI エージェントの設定 |
 | `extension/media/model.js` | 観測どうしを組み合わせる中核：項目を文と関数に置く、場所を比べる、気付きを数える、名前で照らし合わせる、関数の似かた。DOM に依存せず、Node.js でもテストできる |
 | `extension/media/sim.js`・`map.js`・`main.js` | 力学配置、星図の描画と操作、画面 |
 | `.adhuc/observers/` | Adhuc 自身の開発のための観測（共通規格が Engine・GUIDE・Webview で揃っているか） |
 | `tools/measure/` | 測定に使ったプログラム |
+| `tools/webview/` | Webview をブラウザで開くための台（下の「画面の確認」） |
 
 バージョンはそれぞれ独立している：拡張機能（`extension/package.json`、リリースのタグ）、エンジン（`EngineVersion`）、スキル（`SkillVersion`）、共通規格（`StandardVersion`）。後の 3 つは `engine/main.go` / `engine/standard.go` にあり、`adhuc version` で確認できる。
 
 ## ビルドとテスト
 
-必要なもの：Go 1.25.6 以降、Node.js 22 以降、VS Code
+必要なもの：Go 1.25.6 以降（`engine/go.mod`）、Node.js 22 以降と npm、git（エンジンは git でファイルを数え、テストは git リポジトリを作る）、VS Code 1.90 以降。
+C コンパイラは要らない（`CGO_ENABLED=0`）。Windows・macOS・Linux のどれでも同じ手順で動く。clone した直後に必要なのは `npm ci` だけで、
+Git 管理外のファイルに頼るものはない（`extension/bin`・`out`・`THIRD_PARTY_NOTICES.txt` などはすべてビルドで作られる）。
 
 ```sh
 cd extension
@@ -42,6 +45,48 @@ extension/bin/adhuc syntax <file>                 # 1 ファイルの構造（�
 
 - VS Code でこのリポジトリを開き、F5（Run Adhuc）で拡張を起動できる。
 - `npm test` はテスト用の VS Code をダウンロードする。手元の VS Code を使うときは `VSCODE_PATH=<Code の実行ファイル>` を指定する。
+
+| 環境変数 | 意味 |
+| --- | --- |
+| `ADHUC_HOME` | ユーザーの観測などの置き場所（既定 `~/.adhuc`）。試すときは使い捨ての場所にすると、自分の観測を汚さない |
+| `ADHUC_CACHE` | 構造の保存先（既定は OS のキャッシュ置き場の `adhuc/syntax`） |
+| `VSCODE_PATH` / `VSCODE_VERSION=min` | `npm test` で使う VS Code（手元のもの / 対応する最も古い版） |
+| `ADHUC_AGENTS_HOME` | 統合テスト専用。スキルを書き込むホームを差し替える |
+
+## 画面の確認
+
+Webview（`extension/media/`）には自動テストがない。組み合わせの計算（`model.js`）は `npm run test:model` で確かめ、画面は実際に見て確かめる。
+
+- **ブラウザで**（速い）：`tools/webview/index.html` の先頭にある手順で、実際の観測結果を `extension/media/*` にそのまま読ませる。
+  `node --check` では見つからない実行時のエラー（同じ名前の関数を 2 つ書いて地図が描かれなくなった、など）はコンソールに出る。
+- **VS Code で**：F5（Run Adhuc）。別のプロファイルで開くなら
+  `code --extensionDevelopmentPath=<リポジトリ>/extension --user-data-dir <使い捨て> --disable-extensions <開くフォルダー>`。
+  新しいプロファイルは AI 機能の案内（サインイン）を出すので、`<使い捨て>/User/settings.json` に
+  `{"chat.disableAIFeatures": true, "workbench.startupEditor": "none"}` を置いておく。
+  パネルのスクリプトは、パネルを閉じて開き直すまで古いまま。
+
+## 設計の要点
+
+CLAUDE.md の構想を、0.3.0 では次の形にした（理由は各コミットのメッセージにも残してある）。
+
+- **観測どうしは互いを知らない。** 共通規格が共有するのは、項目の場所（`path` と `line`）と名前（`key`）だけ。
+  `line` は構造の索引で文と関数に置かれ、そこで別々の観測が出会う。`key` は観測どうしの照らし合わせに使う。画面は観測の種類ではなく、結果の形と場所だけを知っている。
+- **構造の索引はエンジン、組み合わせは画面。** エンジンは TS / JS を gotreesitter（Go だけで動く tree-sitter）で読み、関数と文（ブロック・順序・入れ子・呼び出し・代入）に絞って渡す。
+  比べる・気付き・照合・似かたは `model.js` が計算するので、特徴を選び直しても往復がない。組み合わせを変えるなら `model.js` を、表示を変えるなら `map.js`・`main.js` を触る。
+- **比べる範囲の定義。** ある場所の「周り」は、同じ文と、同じブロックで次の同じ特徴までに続く文（その中の入れ子は区別。最大 200 文）。資料の実験（`ctx.beginPath` 3/4、`state.isLoading` 4/5・3/5、入れ子の `sendDone`）はこの定義で再現する（`test/model.test.js`）。
+- **索引は観測より先に、隔離して作る。** リポジトリのファイルを読む処理なので、観測と同じく子プロセスで上限つき。内容のハッシュで保存するので、観測の `syntax()` も編集後の再観測も解析し直さない。
+- **保存した見方は `.adhuc/views.json` のデータ。** 特徴の ID（`call:ctx.beginPath`、`o:<観測>/<一覧の label>#<key>` など）で指す。ID の形を変えると保存した見方が見つからなくなる。
+- **数えた事実だけを示す。** 規則から外れた場所も「問題」とは書かない。良し悪しの判定は利用者に残す。
+
+## 既知の課題と未決事項
+
+- 関数より細かい構造は TypeScript / JavaScript だけ。構文であって意味ではない（`obj.save()` の呼び先は分からない）。
+- Webview の自動テストはない（上の「画面の確認」）。
+- 27 万行規模（excalidraw）では、画面のひとまとまりの処理が約 0.5 秒かかる（Worker には移していない）。
+- 編集したときの星図の配置の安定性は測っていない（前回の配置から続けて計算する作りにはしてある）。「性質」に寄せたときの形の変わり方は、ファイルをまたいで似た関数が少ないリポジトリでは小さい。
+- 気付きの並べ方（スコア）は、Adhuc・Code Grimoire・excalidraw を見て調整したヒューリスティック。
+- macOS / Linux の実際の画面は確認していない（CI だけ）。
+- 測定の条件と数値は [measurements.md](measurements.md)。
 - `npm run package` は VSIX に入るファイルを許可リストで確かめ、ビルドしたマシンのパスが含まれていれば失敗する。同梱するサードパーティのライセンス（`THIRD_PARTY_NOTICES.txt`）は、ビルドしたバイナリが実際に含むモジュールから生成する。
 
 ## CI/CD
@@ -64,7 +109,7 @@ GitHub Actions の標準ランナー（公開リポジトリでは無料）だ�
 
 ## リリースの手順
 
-1. `extension/package.json` の `version` を上げる。
+1. `extension/package.json` の `version` を上げる。README の「はじめかた」は 0.3.0 を Pre-release として入れる手順になっているので、偶数の minor（通常のリリース）にするときは書き直す。
    - Marketplace は `major.minor.patch` だけを受け付ける。VS Code の推奨に従い、**minor が奇数なら Pre-release、偶数なら通常のリリース**として公開する（例：`0.1.x` は Pre-release、`0.2.0` は通常のリリース）。
    - Marketplace に Pre-release 版しかないと、「Install」を押しても「リリース版がない」と表示され、「Install Pre-Release」を選び直す必要がある（CLI では `--pre-release` が必要。0.1.0 のときに VS Code 1.151 で確認）。0.2.0 からは通常のリリースがあるので、この手順は要らない。
    - Preview という位置付け（Marketplace の Preview 表示、GitHub Releases の題名の「Preview」）は `package.json` の `preview` で決まり、版の番号とは関係しない。

@@ -8,3 +8,6 @@ extension/LICENSE
 extension/THIRD_PARTY_NOTICES.txt
 extension/README.md
 extension/CHANGELOG.md
+
+# reports for tools/webview (they contain file names of whatever was observed)
+tools/webview/*.json

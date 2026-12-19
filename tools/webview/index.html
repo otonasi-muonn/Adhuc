@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<!--
+  The Adhuc webview in a plain browser, for working on the UI without
+  restarting VS Code. It loads extension/media/* as they are, fakes the
+  VS Code API, and shows a real report from the engine.
+
+    extension/bin/adhuc run --root <project> --files --syntax > tools/webview/report.json
+    python -m http.server 8765        (from the repository root; any static server works)
+    open http://127.0.0.1:8765/tools/webview/?report=report.json
+
+  ?light=1 uses light theme colours; ?views=<JSON array> fakes saved views.
+  Messages the webview sends are logged to the console ("[post] ...").
+  Theme colours below are approximations of VS Code's default themes.
+-->
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<link rel="stylesheet" href="../../extension/media/main.css">
+<style>
+body {
+  --vscode-font-family: "Segoe UI", sans-serif; --vscode-font-size: 13px; --vscode-editor-font-family: Consolas, monospace;
+  --vscode-foreground: #cccccc; --vscode-descriptionForeground: #9d9d9d; --vscode-editor-background: #1f1f1f;
+  --vscode-textLink-foreground: #4daafc; --vscode-button-background: #0078d4; --vscode-button-foreground: #fff; --vscode-button-hoverBackground: #026ec1;
+  --vscode-button-secondaryBackground: #313131; --vscode-button-secondaryForeground: #ccc; --vscode-panel-border: #2b2b2b;
+  --vscode-editorWidget-background: #202020; --vscode-charts-yellow: #e2c08d; --vscode-charts-blue: #3794ff; --vscode-charts-orange: #d18616; --vscode-charts-red: #f14c4c;
+  --vscode-focusBorder: #0078d4; --vscode-errorForeground: #f85149; --vscode-editorHoverWidget-background: #202020; --vscode-editorHoverWidget-border: #454545;
+  background: #1f1f1f; color: #ccc; font-family: "Segoe UI", sans-serif; font-size: 13px;
+}
+body.vscode-light {
+  --vscode-foreground: #3b3b3b; --vscode-descriptionForeground: #6f6f6f; --vscode-editor-background: #ffffff; --vscode-panel-border: #e5e5e5;
+  --vscode-editorWidget-background: #f8f8f8; --vscode-charts-yellow: #bf8803; --vscode-button-secondaryBackground: #e5e5e5; --vscode-button-secondaryForeground: #3b3b3b;
+  --vscode-editorHoverWidget-background: #f8f8f8; --vscode-editorHoverWidget-border: #c8c8c8;
+  background: #fff; color: #3b3b3b;
+}
+</style>
+</head>
+<body class="vscode-dark">
+<div id="app"></div>
+<script>
+  const params = new URLSearchParams(location.search);
+  if (params.get("light")) document.body.className = "vscode-light";
+  let saved = JSON.parse(sessionStorage.getItem("adhuc-state") || "null");
+  window.posted = [];
+  window.acquireVsCodeApi = () => ({
+    getState: () => saved,
+    setState: (s) => {
+      saved = s;
+      sessionStorage.setItem("adhuc-state", JSON.stringify(s));
+    },
+    postMessage: (msg) => {
+      window.posted.push(msg);
+      console.log("[post]", JSON.stringify(msg));
+      if (msg.type === "ready") {
+        fetch(params.get("report") || "report.json")
+          .then((r) => r.json())
+          .then((report) => {
+            const views = JSON.parse(params.get("views") || "[]");
+            window.postMessage({ type: "state", running: false, generation: 1, report, project: { permission: "allowed", trusted: true }, views }, "*");
+          });
+      }
+    },
+  });
+</script>
+<script src="../../extension/media/model.js"></script>
+<script src="../../extension/media/sim.js"></script>
+<script src="../../extension/media/map.js"></script>
+<script src="../../extension/media/main.js"></script>
+</body>
+</html>
