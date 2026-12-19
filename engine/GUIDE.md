@@ -65,23 +65,49 @@ git リポジトリ以外では、隠しファイルと `node_modules` を除く
 
 ```python
 s = syntax("src/app.ts")          # None なら構造なし（他の言語、または読めなかった）
+s.lang, s.errors                  # "typescript" / "tsx" / "javascript"、回復した構文エラーの数
 for f in s.functions:             # 関数・メソッド・本体が { } のアロー関数
-    f.name, f.kind, f.line, f.end, f.params, f.parent   # parent: 外側の関数の番号（なければ -1）
+    f.name       # 名前。無名なら書かれた場所から付ける（代入先の "obj.handler"、オブジェクトのキー "onClick"、渡した先の "fetch().then(…)" や 'el.on("click", …)'）。分からなければ ""
+    f.kind       # "function" "arrow" "method" "getter" "setter" "constructor"
+    f.line, f.end
+    f.params     # 引数の数
+    f.parent     # 外側の関数の番号（s.functions の 0 から始まる番号。なければ -1）
 for st in s.statements:           # すべての文（文書の順）
-    st.kind      # "expression" "declaration" "if" "for" "while" "switch" "try" "return" "function" "class" "import" ...
-    st.line, st.end, st.depth     # depth: いくつの文の中にあるか
+    st.kind      # "expression" "declaration" "if" "for" "while" "do" "switch" "try" "return" "throw"
+                 # "break" "continue" "function" "class" "import" "export" "label" "block" "type" "namespace" "other"
+    st.line, st.end, st.depth     # depth: いくつの文の中にあるか（else if は入れ子に数えない）
     st.function  # どの関数の本体か（s.functions の番号。ファイルの直下なら -1）
-    st.parent    # どの文の中にあるか（同じ関数の中で。なければ -1）
+    st.parent    # どの文の中にあるか（s.statements の 0 から始まる番号。同じ関数の中で。なければ -1）
     st.block     # どの { } の中か（ファイル内の番号）。同じ block の文は順に並んだ兄弟
     st.calls     # この文が直接する呼び出し ["ctx.beginPath", "fetch().then", "new Map"]
-    st.assigns   # この文がする代入 ["state.isLoading =", "state.isLoading = false", "i++"]
-    st.text      # 文の 1 行目
+    st.assigns   # この文が直接する代入 ["state.isLoading =", "state.isLoading = false", "i++"]
+    st.text      # 文の 1 行目（空白を詰め、120 バイトまで）
 ```
+
+`calls` と `assigns` は、その文に**直接**書かれたものだけです。`if` の本体のように中の文に書かれたものは、その中の文に付きます
+（条件式 `if (ready())` の呼び出しは `if` 文のもの）。中身が式だけのアロー関数の中の呼び出しと代入は、それが書かれた文のものです。
+
+呼び出しと代入の対象は、名前の連なりで書きます。`a.b.c`、呼び出しの結果は `()`（`fetch().then`）、添字は中身を除いて `[]`（`items[].render`）、
+括弧と `as` などの型の指定は外します。名前で表せないもの（`(a || b)()` の呼び出し先など）は含みません。1 つの文につき最大 100 個です。
+
+`assigns` の形：
+
+| コード | `assigns` |
+| --- | --- |
+| `state.isLoading = false` | `"state.isLoading ="` と `"state.isLoading = false"`（右辺がリテラルのときだけ 2 つ目も付く） |
+| `state.count = n + 1` | `"state.count ="` |
+| `total += x` | `"total +="` |
+| `i++` / `--i` | `"i++"` / `"i--"` |
+| `const x = 1` | なし（宣言は代入として数えない） |
+| `[a, b] = pair` | なし（名前で表せない） |
+
+1 つの代入を数えるときは、`" ="` や `" +="` などで終わるものだけを見ると二重に数えません。
 
 - 構文であって意味ではありません。`obj.save()` は「`obj.save` という形の呼び出しがある」という事実で、どの関数が呼ばれるかは分かりません。
 - 中身が式だけのアロー関数（`x => x.id`）は関数として数えず、その呼び出しは書かれている文のものになります。
 - 構文エラーがあっても読める範囲で返します（`s.errors` が 0 より大きい）。
-- 1 つのファイルの構造は `adhuc syntax <ファイル>` で確認できます。
+- 対象は `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`（`.d.ts` と `.min.js` を除く）。1 MB を超えるファイルは `None` です。
+- 1 つのファイルの構造は `adhuc syntax <ファイル>` で確認できます。表示は JSON で、`st.function` は `fn` という名前になり、空の `calls` / `assigns` と 0 の `errors` は省かれます（観測からは `[]` / `0` として読めます）。
 
 ### Python との違い（よくつまずく点）
 
@@ -119,6 +145,8 @@ for st in s.statements:           # すべての文（文書の順）
 
 - 項目は返した順に表示されます。並べ替えは観測プログラム側で行ってください。
 - `path` と `line` を持つ項目は、その行を含む**文と関数**に結び付きます（TypeScript / JavaScript）。ファイル単位ではなく、関数単位・文単位で地図に現れ、比べられます。
+  - 文は、その行を含む最も内側のもの（`if (x) { y(); }` のように 1 行に並ぶときは中の `y();`）。関数の 1 行目（`function f() {` の行）は、その関数自身に結び付きます。
+  - 文の中の特定の式の行は分かりません。複数行の文を指すときは、その文のどの行でも同じ文に結び付きます。
 - 1つのファイル（同じ行でも）を指す項目がいくつあっても構いません。Adhuc が値を合計したりまとめたりすることはありません。
 - `path` を持つ項目は、コードの地図上でそのファイルを光らせ、クリックでファイルを開けます。
   - ファイルごとに1項目で値を持つ `items`（例：ファイルごとの行数）は、地図上の光線の長さとして描かれます。リストにないファイルは「値なし」で、0 とは描かれません。
@@ -145,6 +173,10 @@ for st in s.statements:           # すべての文（文書の順）
    ですから、**項目にはできるだけ `line` を付けてください**。行が分かるだけで、ほかのすべての観測と組み合わせられます。
 2. **名前**：`key`。別々の観測が同じ `key` の項目を出すと、Adhuc は名前で照らし合わせ、片方にしかない名前を示します
    （例：依存関係の観測が出すパッケージ名と、import の観測が出すパッケージ名）。
+   - `key` には、その物がふだん書かれるとおりの名前を使ってください：パッケージは `package.json` / `go.mod` の名前（`react`、`@types/node`、`go.starlark.net`）、
+     コードの中の物はコードでの書き方（`state.isLoading`、`ctx.beginPath`）、設定は設定ファイルでのキー。接頭辞や説明は付けません。
+   - 組み込みの観測の `key`：依存関係と import はパッケージ名。
+   - 照らし合わせるのは観測どうしの `key` です。Adhuc 自身が構造から数える呼び出し・代入（`ctx.beginPath`、`state.isLoading =`）とは、名前ではなく**場所**（同じ文）で組み合わさります。
 
 特徴に意味を与えるのも観測の役目です。たとえば `ctx.stroke()` と `ctx.fill()` の行に同じ項目（「描画の確定」）を付けると、
 それまで別々だった 2 つの呼び出しが 1 つの特徴として数えられ、新しい規則や例外が見えるようになります。
