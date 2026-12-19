@@ -200,3 +200,51 @@ test("a change in the code changes the comparison", () => {
   const c = M.compare(observe(s, "loc"), "call:ctx.beginPath");
   assert.equal(c.columns.find((x) => x.feature.id === "call:ctx.arc").count, 4);
 });
+
+// What the user is shown on coming back: the current report against a summary
+// of the one they last looked at. A failure is never read as "fewer".
+test("changes since the user last looked compare only like with like", () => {
+  const s = setup(FILES);
+  const run = () => {
+    const env = { ...process.env, ADHUC_HOME: s.home, ADHUC_CACHE: path.join(s.dir, "cache") };
+    const report = JSON.parse(execFileSync(ENGINE, ["run", "--root", s.project, "--files", "--syntax", "--only", "loc"], { env, encoding: "utf8", maxBuffer: 64 << 20 }));
+    for (const ob of report.observers) ob.method = "builtin:" + report.engine;
+    const m = M.build(report);
+    return { report, snap: M.snapshot(m, report, { views: [{ compare: "call:ctx.beginPath" }], found: M.discoveries(m), at: 1 }) };
+  };
+  const before = run();
+  assert.equal(M.changes(null, before.snap).first, true, "nothing to compare with the first time");
+  assert.equal(M.changes(before.snap, before.snap).count, 0, "the same code, no changes");
+
+  fs.writeFileSync(path.join(s.project, "src/draw.js"), FILES["src/draw.js"].replace("ctx.moveTo(i, 0);", "ctx.arc(i, 0, 1, 0, 7);"));
+  fs.writeFileSync(path.join(s.project, "src/loading.ts"), FILES["src/loading.ts"].replace(/export function onError\(\) \{[^}]*\}\n/, ""));
+  fs.appendFileSync(path.join(s.project, "src/worker.ts"), "function extra() {\n  sendDone();\n}\n");
+  const after = run();
+  const ch = M.changes(before.snap, after.snap);
+  assert.deepEqual(ch.functions.added.map((f) => f.id), ["src/worker.ts::extra"]);
+  assert.deepEqual(ch.functions.removed.map((f) => f.id), ["src/loading.ts::onError"]);
+  assert.deepEqual(ch.functions.changed.map((f) => f.id), ["src/draw.js::draw"], "same size, different make-up");
+  const loc = ch.observers.find((o) => o.id === "loc");
+  assert.equal(loc.kind, "value");
+  assert.ok(loc.metric && loc.metric.to !== loc.metric.from, "the line count moved");
+  assert.deepEqual(ch.views.map((v) => [v.compare, v.from.groups, v.to.groups]), [["call:ctx.beginPath", 3, 2]], "the saved view counts differently");
+
+  // The observer fails: a change of state, not a drop to zero, and the last
+  // good result stays the baseline.
+  const failed = JSON.parse(JSON.stringify(after.report));
+  Object.assign(failed.observers[0], { status: "error", error: "timed out", observations: [] });
+  const failedSnap = M.snapshot(M.build(failed), failed, {});
+  const st = M.changes(after.snap, failedSnap).observers.find((o) => o.id === "loc");
+  assert.deepEqual([st.kind, st.from, st.to], ["status", "ok", "error"]);
+  assert.deepEqual(M.mergeSnapshot(after.snap, failedSnap).observers.loc, after.snap.observers.loc);
+
+  // A different observer program, or a different parser, is not compared.
+  const rewritten = JSON.parse(JSON.stringify(after.snap));
+  rewritten.observers.loc.method = "sha:other";
+  rewritten.observers.loc.metric.value += 100;
+  assert.equal(M.changes(after.snap, rewritten).observers.find((o) => o.id === "loc").kind, "method");
+  const upgraded = Object.assign({}, after.snap, { engine: "9.9.9" });
+  const up = M.changes(before.snap, upgraded);
+  assert.equal(up.structure, "method");
+  assert.equal(up.functions, null, "functions are not compared across parsers");
+});

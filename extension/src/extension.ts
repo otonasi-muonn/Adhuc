@@ -29,6 +29,7 @@ interface ObserverResult {
   error?: string;
   observations: Observation[];
   held?: boolean;
+  method?: string; // what produced the result (see methodOf); changes are compared only within one method
 }
 
 interface Item {
@@ -50,6 +51,7 @@ interface ViewState {
   project?: { permission: Permission | "undecided"; trusted: boolean };
   views: View[];
   viewsError?: string;
+  guide?: boolean; // show the map's key: the user has not closed it yet
 }
 
 // A saved way of looking: the places a feature occurs, compared. Views are
@@ -159,6 +161,97 @@ async function disallowProject() {
   }
 }
 
+// ---- what the user last looked at ----------------------------------------------
+//
+// The webview sends a summary of each report the user actually looked at (see
+// snapshot() in media/model.js). The latest one is kept in VS Code's storage
+// for this workspace: personal, never in the repository. A visit's baseline is
+// the latest summary from before the visit began, so observing in the
+// background never moves it, and closing the panel or VS Code does not lose it.
+// A visit begins when the panel opens, when the user comes back to it after a
+// pause (the webview says so), or when they mark the changes as seen.
+
+type Snapshot = { v: number; at: number; [k: string]: unknown };
+const SEEN_FILE = "seen.json";
+const MAX_SEEN_BYTES = 32 * 1024 * 1024;
+let latestSeen: Snapshot | null | undefined; // undefined: not read yet
+let baseline: Snapshot | null = null;
+let seenWrite: NodeJS.Timeout | undefined;
+
+function seenPath(): string | undefined {
+  return context.storageUri ? path.join(context.storageUri.fsPath, SEEN_FILE) : undefined;
+}
+
+function loadSeen(): Snapshot | null {
+  if (latestSeen === undefined) {
+    latestSeen = null;
+    const file = seenPath();
+    try {
+      if (file && fs.statSync(file).size <= MAX_SEEN_BYTES) {
+        const data = JSON.parse(fs.readFileSync(file, "utf8"));
+        latestSeen = data && typeof data.v === "number" ? data : null;
+      }
+    } catch {
+      // none yet, or unreadable: as if nothing was seen
+    }
+  }
+  return latestSeen ?? null;
+}
+
+// The webview's model.js, for merging summaries the same way it builds them.
+function modelLib(): { mergeSnapshot(prev: Snapshot | null, cur: Snapshot): Snapshot } {
+  return require(path.join(context.extensionPath, "media", "model.js"));
+}
+
+function storeSeen(snap: Snapshot) {
+  latestSeen = modelLib().mergeSnapshot(loadSeen(), snap);
+  const file = seenPath();
+  if (!file) {
+    return;
+  }
+  if (seenWrite) {
+    clearTimeout(seenWrite);
+  }
+  seenWrite = setTimeout(writeSeen, 1000);
+}
+
+// writeSeen keeps the last snapshot on disk: a moment after the user looked,
+// and on the way out, so a look just before closing is not lost.
+function writeSeen() {
+  const file = seenPath();
+  if (seenWrite) {
+    clearTimeout(seenWrite);
+  }
+  seenWrite = undefined;
+  if (!file || !latestSeen) {
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(latestSeen));
+  } catch (e) {
+    console.error("Adhuc: could not keep what was seen", e);
+  }
+}
+
+function beginVisit() {
+  baseline = loadSeen();
+  panel?.webview.postMessage({ type: "baseline", baseline });
+}
+
+// methodOf names what produced an observer's result: the engine's version for
+// builtins, the program's content for the rest.
+function methodOf(ob: ObserverResult, engine: string): string {
+  if (!ob.path) {
+    return `builtin:${engine}`;
+  }
+  try {
+    return "sha:" + sha256(fs.readFileSync(ob.path)).slice(0, 16);
+  } catch {
+    return "unknown";
+  }
+}
+
 // Asked once, when a project with observers is first observed. Dismissing the
 // question leaves it undecided (asked again next session); either answer is
 // remembered, and can be changed from the panel or the command palette.
@@ -252,10 +345,14 @@ export function activate(ctx: vscode.ExtensionContext) {
   }
   // For the integration test: the current state, and the way in for what
   // the webview sends.
-  return { snapshot: (): ViewState => state, receive: onMessage };
+  return { snapshot: (): ViewState => state, receive: onMessage, seen: () => ({ baseline, latest: loadSeen(), file: seenPath() }) };
 }
 
-export function deactivate() {}
+export function deactivate() {
+  if (seenWrite) {
+    writeSeen();
+  }
+}
 
 function workspaceRoot(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -355,7 +452,13 @@ async function refresh(manual: boolean) {
   }
   setState({ ...state, running: true });
   try {
-    const args = ["run", "--root", root, "--files", "--syntax"];
+    // The structure index is only for the panel: without it, a run in the
+    // background (for the status bar and the Problems panel) is lighter, and
+    // the extension does not hold megabytes of structure nobody is looking at.
+    const args = ["run", "--root", root, "--files"];
+    if (panel) {
+      args.push("--syntax");
+    }
     const allowed = projectAllowed(root);
     if (allowed) {
       args.push("--project");
@@ -364,6 +467,9 @@ async function refresh(manual: boolean) {
       args.push("--except", [...held.keys()].join(","));
     }
     const report = JSON.parse(await engine(args)) as Report;
+    for (const ob of report.observers) {
+      ob.method = methodOf(ob, report.engine);
+    }
     for (const ob of report.observers) {
       if (ob.status === "error" && LIMIT_HIT.test(ob.error ?? "")) {
         held.set(ob.id, { key: holdKey(ob), result: ob });
@@ -385,6 +491,7 @@ async function refresh(manual: boolean) {
       project: { permission: decided ?? "undecided", trusted: vscode.workspace.isTrusted },
       views: views.views,
       viewsError: views.error,
+      guide: !context.globalState.get("adhuc.guideSeen"),
     });
     if (report.pending?.length && !decided && vscode.workspace.isTrusted && !askedThisSession) {
       askPermission(report.pending);
@@ -416,7 +523,11 @@ function post() {
   if (!panel) {
     return;
   }
-  if (state.generation === postedGeneration && state.report) {
+  // A report from a background run has no structure; the panel waits for
+  // the run its opening started.
+  if (state.report && state.report.syntax === undefined) {
+    panel.webview.postMessage({ ...state, report: undefined, running: true });
+  } else if (state.generation === postedGeneration && state.report) {
     panel.webview.postMessage({ ...state, report: undefined, same: true });
   } else {
     postedGeneration = state.generation;
@@ -500,14 +611,38 @@ function openPanel() {
 </body>
 </html>`;
   panel.webview.onDidReceiveMessage(onMessage);
-  panel.onDidDispose(() => (panel = undefined));
+  panel.onDidDispose(() => {
+    panel = undefined;
+    // The structure is only for the panel; let it go until the panel opens again.
+    if (state.report?.syntax !== undefined) {
+      state = { ...state, report: { ...state.report, syntax: undefined } };
+    }
+  });
+  beginVisit();
+  if (!state.report || state.report.syntax === undefined) {
+    refresh(false);
+  }
 }
 
-async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string }) {
+async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown }) {
   switch (msg.type) {
     case "ready":
       postedGeneration = -1;
       post();
+      panel?.webview.postMessage({ type: "baseline", baseline });
+      break;
+    case "seen":
+      if (msg.snapshot && typeof msg.snapshot === "object") {
+        storeSeen(msg.snapshot as Snapshot);
+      }
+      break;
+    case "visit":
+    case "markSeen":
+      beginVisit();
+      break;
+    case "guideSeen":
+      await context.globalState.update("adhuc.guideSeen", true);
+      state = { ...state, guide: false };
       break;
     case "refresh":
       refresh(true);

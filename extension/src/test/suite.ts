@@ -90,12 +90,9 @@ export async function run() {
   const deps = await until("dependencies observer", () => observer("dependencies"));
   assert.strictEqual(deps.observations[0].value, 1, "react is the only dependency");
 
-  // 1b. So does the structure of the TypeScript code: functions and
-  //     statements, where observers' items will fall.
-  const syntax = api.snapshot().report?.syntax;
-  assert.strictEqual(syntax?.status, "ok", JSON.stringify(syntax));
-  const greet = syntax.files.find((f) => f.path === "src/greet.ts");
-  assert.ok(greet && greet.statements.length === 2 && greet.functions.some((f) => f.name === "greet"), JSON.stringify(syntax.files));
+  // 1b. Until the panel opens, the structure is not read: observing in the
+  //     background (status bar, Problems panel) stays light.
+  assert.strictEqual(api.snapshot().report?.syntax, undefined, "no structure without the panel");
 
   // 2. An observer is added by writing a file, nothing else. It is part of
   //    the project, so Adhuc first asks whether to run the project's
@@ -159,8 +156,30 @@ export async function run() {
   fs.writeFileSync(hogFile, "def observe():\n    return {\"kind\": \"metric\", \"value\": 1}\n");
   await until("held observer resumes after its file changes", () => observer("hog")?.status === "ok");
 
-  // 6. The panel opens.
+  // 6. The panel opens, and with it the structure of the TypeScript code is
+  //    read: functions and statements, where observers' items will fall.
   await vscode.commands.executeCommand("adhuc.open");
+  const syntax = await until("the structure, once the panel is open", () => !api.snapshot().running && api.snapshot().report?.syntax);
+  assert.strictEqual(syntax.status, "ok", JSON.stringify(syntax));
+  const greet = syntax.files.find((f) => f.path === "src/greet.ts");
+  assert.ok(greet && greet.statements.length === 2 && greet.functions.some((f) => f.name === "greet"), JSON.stringify(syntax.files));
+
+  // 6a. What the user looked at is kept for next time, outside the
+  //     repository; a new visit compares with it. A failed observer does not
+  //     replace what was last seen working.
+  const seen = api as unknown as { seen(): { baseline: any; latest: any; file?: string } };
+  assert.strictEqual(seen.seen().baseline, null, "nothing seen before the first visit");
+  const looked = { v: 1, at: 1, engine: "x", structure: true, units: { "src/greet.ts::greet": [2, "h"] }, files: {}, observers: { loc: { title: "コード量", status: "ok", method: "m", metric: { label: "", value: 5, unit: "行" }, lists: {} } }, views: {}, finds: [] };
+  await api.receive({ type: "seen", snapshot: looked });
+  await api.receive({ type: "seen", snapshot: { ...looked, at: 2, observers: { loc: { title: "コード量", status: "error", method: "m" } } } });
+  await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+  await until("the structure let go with the panel", () => api.snapshot().report?.syntax === undefined);
+  await vscode.commands.executeCommand("adhuc.open");
+  const visit = seen.seen();
+  assert.strictEqual(visit.baseline?.at, 2, "the new visit starts from what was last seen");
+  assert.strictEqual(visit.baseline?.observers.loc.status, "ok", "a failure does not become the baseline");
+  assert.ok(visit.file && path.relative(project, visit.file).startsWith("..") && !fs.existsSync(path.join(project, ".adhuc", "seen.json")), `kept outside the project: ${visit.file}`);
+  await until("written for the next session", () => visit.file && fs.existsSync(visit.file));
 
   // 6b. "+" turns a wish into a placeholder that is on the shelf at once, and
   //     a request any agent can follow on the clipboard.

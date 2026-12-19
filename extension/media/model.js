@@ -602,6 +602,168 @@
     return out;
   }
 
+  // ---- what was seen, and what changed since -----------------------------------
+  //
+  // A snapshot is a small summary of one report, kept (outside the
+  // repository) as "what the user last looked at". changes() compares the
+  // current one with it. Only like is compared with like:
+  //   - a failed or held observer is a change of state, never a drop to zero;
+  //   - an observer whose program (method) changed is not compared at all;
+  //   - functions are compared only when the structure was read both times by
+  //     the same engine (a new parser could name or count them differently).
+
+  const SNAPSHOT = 1;
+  const MAX_SNAP_ITEMS = 2000; // per list; past it only the count is kept
+  const MAX_SNAP_FILES = 20000;
+
+  function hash(s) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  const itemId = (it) => hash(`${it.label}\u0000${it.path || ""}\u0000${it.key || ""}`);
+
+  // findKey names a discovery the same way from one report to the next.
+  function findKey(d) {
+    if (d.type === "rule") return `rule:${d.pivot.id}|${d.with.id}`;
+    if (d.type === "similar") return `similar:${[d.a.id, d.b.id].sort().join("|")}`;
+    return d.id;
+  }
+
+  // snapshot summarises a report as built into m. opts: { found, views, at }.
+  function snapshot(m, report, opts) {
+    const o = opts || {};
+    const structure = !!(m.syntax && m.syntax.status === "ok");
+    const units = {};
+    if (structure)
+      for (const u of m.units) {
+        if (u.kind === "file") continue;
+        const own = [...u.feats.keys()].filter((id) => !id.startsWith("o:")).sort();
+        units[u.id] = [u.stmts.length, hash(own.join("\n"))];
+      }
+    const files = {};
+    const list = report.files || [];
+    for (const f of list.slice(0, MAX_SNAP_FILES)) files[f.path] = f.size;
+    const observers = {};
+    for (const ob of report.observers || []) {
+      const e = { title: ob.title, status: ob.held ? "held" : ob.status, method: ob.method || "" };
+      if (e.status === "ok") {
+        const metric = ob.observations.find((x) => x.kind === "metric");
+        if (metric && typeof metric.value === "number") e.metric = { label: metric.label || "", value: metric.value, unit: metric.unit || "" };
+        e.lists = {};
+        ob.observations.forEach((x, i) => {
+          if (x.kind !== "items" || !Array.isArray(x.items)) return;
+          const key = x.label || String(i);
+          const l = { n: x.items.length, unit: x.unit || "" };
+          if (!x.truncated && x.items.length <= MAX_SNAP_ITEMS) l.ids = x.items.map(itemId);
+          e.lists[key] = l;
+        });
+      }
+      observers[ob.id] = e;
+    }
+    for (const p of report.pending || []) if (!observers[p.id]) observers[p.id] = { title: p.id, status: "pending", method: "" };
+    const views = {};
+    if (structure)
+      for (const v of o.views || []) {
+        const c = m.features.has(v.compare) ? compare(m, v.compare) : null;
+        views[v.compare] = c ? { n: c.sites.length, groups: c.groups.length } : { n: 0, groups: 0 };
+      }
+    return {
+      v: SNAPSHOT,
+      at: o.at || 0,
+      engine: report.engine || "",
+      structure,
+      units,
+      files,
+      filesTruncated: list.length > MAX_SNAP_FILES,
+      observers,
+      views,
+      finds: structure && o.found ? o.found.map(findKey) : null,
+    };
+  }
+
+  // changes compares the current snapshot with the one the user last saw.
+  function changes(base, cur) {
+    const out = { first: !base || base.v !== SNAPSHOT, since: base ? base.at : 0, structure: "ok", functions: null, files: null, observers: [], views: [], finds: [], count: 0 };
+    if (out.first) return out;
+    if (!base.structure || !cur.structure) out.structure = "unavailable";
+    else if (base.engine !== cur.engine) out.structure = "method";
+    else {
+      const fx = { added: [], removed: [], changed: [] };
+      for (const [id, [n, h]] of Object.entries(cur.units)) {
+        const b = base.units[id];
+        if (!b) fx.added.push({ id, to: n });
+        else if (b[0] !== n || b[1] !== h) fx.changed.push({ id, from: b[0], to: n });
+      }
+      for (const [id, [n]] of Object.entries(base.units)) if (!cur.units[id]) fx.removed.push({ id, from: n });
+      out.functions = fx;
+      out.count += fx.added.length + fx.removed.length + fx.changed.length;
+    }
+    if (!base.filesTruncated && !cur.filesTruncated) {
+      const added = Object.keys(cur.files).filter((p) => !(p in base.files));
+      const removed = Object.keys(base.files).filter((p) => !(p in cur.files));
+      out.files = { added, removed };
+      out.count += added.length + removed.length;
+    }
+    const ids = new Set([...Object.keys(base.observers), ...Object.keys(cur.observers)]);
+    for (const id of ids) {
+      const b = base.observers[id], c = cur.observers[id];
+      let e = null;
+      if (!b) e = { id, title: c.title, kind: "new", to: c.status };
+      else if (!c) e = { id, title: b.title, kind: "gone", from: b.status };
+      else if (b.status !== c.status) e = { id, title: c.title, kind: "status", from: b.status, to: c.status };
+      else if (c.status !== "ok") e = null;
+      else if (b.method !== c.method) e = { id, title: c.title, kind: "method" };
+      else {
+        const lists = [];
+        for (const [label, l] of Object.entries(c.lists || {})) {
+          const old = (b.lists || {})[label];
+          if (!old) continue;
+          const entry = { label, from: old.n, to: l.n, added: null, removed: null };
+          if (old.ids && l.ids) {
+            const was = new Set(old.ids), now = new Set(l.ids);
+            entry.added = l.ids.filter((x) => !was.has(x));
+            entry.removed = old.ids.filter((x) => !now.has(x)).length;
+          }
+          if (entry.from !== entry.to || (entry.added && entry.added.length) || entry.removed) lists.push(entry);
+        }
+        const metric = b.metric && c.metric && b.metric.label === c.metric.label && b.metric.value !== c.metric.value ? { from: b.metric.value, to: c.metric.value, unit: c.metric.unit } : null;
+        if (metric || lists.length) e = { id, title: c.title, kind: "value", metric, lists };
+      }
+      if (e) out.observers.push(e);
+    }
+    out.count += out.observers.length;
+    if (cur.structure && base.structure && base.engine === cur.engine) {
+      for (const [id, v] of Object.entries(cur.views)) {
+        const b = base.views[id];
+        if (b && (b.n !== v.n || b.groups !== v.groups)) out.views.push({ compare: id, from: b, to: v });
+      }
+      if (base.finds && cur.finds) {
+        const was = new Set(base.finds);
+        out.finds = cur.finds.filter((k) => !was.has(k));
+      }
+    }
+    out.count += out.views.length + out.finds.length;
+    return out;
+  }
+
+  // mergeSnapshot keeps, for the parts the current run could not see, what
+  // was last seen working: a failed run must not become the new baseline.
+  function mergeSnapshot(prev, cur) {
+    if (!prev || prev.v !== SNAPSHOT) return cur;
+    const out = Object.assign({}, cur, { observers: Object.assign({}, cur.observers) });
+    if (!cur.structure && prev.structure) Object.assign(out, { structure: true, units: prev.units, views: prev.views, finds: prev.finds, engine: prev.engine });
+    for (const [id, e] of Object.entries(cur.observers)) {
+      const p = prev.observers[id];
+      if ((e.status === "error" || e.status === "held") && p && p.status === "ok" && p.method === e.method) out.observers[id] = p;
+    }
+    return out;
+  }
+
   // ---- naming ----------------------------------------------------------------
 
   function featureLabel(f) {
@@ -619,10 +781,10 @@
 
   function unitLabel(u) {
     if (u.kind === "file") return u.path.split("/").pop();
-    return u.name || `（無名関数 ${u.line} 行）`;
+    return u.name || `無名関数（${u.line} 行目）`;
   }
 
-  const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, REL: { SAME, INSIDE, NEXT, DEEP } };
+  const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, REL: { SAME, INSIDE, NEXT, DEEP } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.AdhucModel = api;
 })(this);
