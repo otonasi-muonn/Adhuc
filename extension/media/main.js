@@ -59,19 +59,19 @@
   const SOURCE = { builtin: "組み込み", user: "自分用", project: "このプロジェクト" };
   const FAMILY = { call: "呼び出し", assign: "代入", kind: "構文", observer: "観測" };
   const KIND = { function: "関数", arrow: "アロー関数", method: "メソッド", getter: "ゲッター", setter: "セッター", constructor: "コンストラクター", file: "ファイル" };
-  const SEVERITY = { info: "参考", warning: "注意", error: "要確認" };
+  const SEVERITY = { info: "情報", warning: "注意", error: "要確認" };
   const STATUS = { error: "エラー", skipped: "対象外", held: "一時停止", pending: "未許可" };
   const STATUS_TO = {
     error: (t) => `${t}：エラーになりました`,
     held: (t) => `${t}：上限を超えたため一時停止しました`,
     skipped: (t) => `${t}：対象外になりました`,
     pending: (t) => `${t}：未許可になりました`,
-    ok: (t) => `${t}：結果が出るようになりました`,
+    ok: (t) => `${t}：観測できるようになりました`,
   };
   const PLACE_CAPTION = [
     [0.35, "同じフォルダー・ファイルの関数が近くに集まっています"],
-    [0.65, "書かれた場所と書き方の似かたを合わせて並べています"],
-    [1.01, "書き方の似た関数が、フォルダーを越えて近づいています（線で結んだ組）"],
+    [0.65, "書かれた場所と書き方の近さを合わせて並べています"],
+    [1.01, "書き方の近い関数が、フォルダーを越えて近づいています（線で結んだ組）"],
   ];
 
   // ---- small helpers -------------------------------------------------------
@@ -320,7 +320,7 @@
       named.length ? h("h4", { class: "sub" }, "片方にしかない名前") : null,
       named.length ? h("ul", { class: "finds" }, named.map(matchCard)) : null,
       counting ? h("p", { class: "empty" }, "数えています…") : null,
-      !counting && !found.length && !noStructure ? h("p", { class: "empty" }, "目立った違いや似た関数は見つかりませんでした。") : null,
+      !counting && !found.length && !noStructure ? h("p", { class: "empty" }, "一部だけ違う書き方や、書き方が似ている関数は見つかりませんでした。") : null,
       noStructure ? h("p", { class: "empty" }, "TypeScript / JavaScript のファイルがないため、関数単位では見ていません。観測の結果はファイル単位で星図に表示されます。") : null,
       h("p", { class: "invite" }, "見たいことが見当たらないときは、観測を足せます。", h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "newObserver" }) }, "観測を足す")),
       scale(report),
@@ -389,7 +389,7 @@
 
   function structureNote() {
     if (!diff || diff.first) return null;
-    if (diff.structure === "unavailable") return h("p", { class: "note" }, "今回または前回、構文を読めなかったため、関数と見方の変化は比べていません。");
+    if (diff.structure === "unavailable") return h("p", { class: "note" }, "今回または前回に構文を読み取れないファイルがあったため、関数と見方の変化は比べていません。");
     if (diff.structure === "method") return h("p", { class: "note" }, "Adhuc の更新でコードの読み方が変わったため、関数と見方の変化は前回と比べていません。");
     return null;
   }
@@ -397,9 +397,9 @@
   function changesSummary() {
     const head = (extra) => h("h3", { class: "section" }, "前回から", extra);
     if (baseline === undefined || !snap) return null;
-    if (!diff || diff.first) return h("section", { class: "changes" }, head(), h("p", { class: "empty" }, "次に開いたとき、前回からの変化がここにまとまります。"));
+    if (!diff || diff.first) return h("section", { class: "changes" }, head(), h("p", { class: "empty" }, "今回見た状態が基準になります。次に開いたとき、ここからの変化がまとまります。"));
     const lines = changeLines();
-    const sinceText = h("span", { class: "meta" }, ` ${since(diff.since)} との比較`);
+    const sinceText = h("span", { class: "meta" }, ` 前回確認（${since(diff.since)}）との比較`);
     if (!lines.length) return h("section", { class: "changes" }, head(sinceText), structureNote(), h("p", { class: "empty" }, "前回確認したときから、変化はありません。"));
     const shown = lines.slice(0, 5);
     return h(
@@ -412,13 +412,13 @@
         "div",
         { class: "actions" },
         h("button", { class: "secondary", onclick: () => go("changes") }, "内訳を見る"),
-        h("button", { class: "secondary", title: "今の状態を基準にして、次からの変化だけを比べます", onclick: markSeen }, "確認済みにする"),
+        h("button", { class: "secondary", title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする"),
       ),
     );
   }
 
   function changesView() {
-    if (!diff || diff.first) return h("article", { class: "details" }, backButton(), h("header", {}, h("h2", {}, "前回からの変化")), h("p", { class: "empty" }, "まだ比べる記録がありません。次に開いたとき、ここに変化がまとまります。"));
+    if (!diff || diff.first) return h("article", { class: "details" }, backButton(), h("header", {}, h("h2", {}, "前回からの変化")), h("p", { class: "empty" }, "まだ比べる記録がありません。今回見た状態が基準になり、次に開いたとき、ここからの変化がまとまります。"));
     const fx = diff.functions;
     const unitLink = (id, extra) => {
       const u = unitOf(id);
@@ -441,7 +441,7 @@
           "li",
           { class: "change-observer" },
           h("button", { class: "link", onclick: () => (ob ? go("lens", { lens: o.id }) : (state.report.pending || []).some((x) => x.id === o.id) ? go("project") : null) }, observerChange(o)),
-          added.length ? h("ul", { class: "items" }, added.slice(0, 8).map((it) => h("li", { class: "item" }, h("div", { class: "item-main" }, it.path ? h("button", { class: "link item-label", onclick: () => openFile(it.path, it.line) }, "新しく：" + it.label) : h("span", { class: "item-label" }, "新しく：" + it.label), it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}`) : null)))) : null,
+          added.length ? h("ul", { class: "items" }, added.slice(0, 8).map((it) => h("li", { class: "item" }, h("div", { class: "item-main" }, it.path ? h("button", { class: "link item-label", onclick: () => openFile(it.path, it.line) }, "新しい：" + it.label) : h("span", { class: "item-label" }, "新しい：" + it.label), it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}`) : null)))) : null,
         ),
       );
     }
@@ -449,19 +449,19 @@
       "article",
       { class: "details" },
       backButton(),
-      h("header", {}, h("h2", {}, "前回からの変化"), h("span", { class: "meta" }, `${since(diff.since)} との比較`)),
-      h("p", { class: "desc" }, "前回 Adhuc を確認したときと、今のコードを比べています。星図では、追加された関数を実線、変わった関数を点線の輪で示しています。"),
+      h("header", {}, h("h2", {}, "前回からの変化"), h("span", { class: "meta" }, `前回確認（${since(diff.since)}）との比較`)),
+      h("p", { class: "desc" }, "前回 Adhuc で確認した状態と、今のコードを比べています。星図では、追加された関数を実線、変更された関数を点線の輪で示しています。"),
       structureNote(),
       fx ? section("追加された関数", fx.added, (f) => unitLink(f.id, `${f.to} 文`)) : null,
-      fx ? section("変わった関数", fx.changed, (f) => unitLink(f.id, f.from === f.to ? "書き方が変化" : `${f.from} → ${f.to} 文`)) : null,
-      fx ? section("なくなった関数", fx.removed, (f) => unitLink(f.id, `${f.from} 文`)) : null,
+      fx ? section("変更された関数", fx.changed, (f) => unitLink(f.id, f.from === f.to ? "書き方が変更" : `${f.from} → ${f.to} 文`)) : null,
+      fx ? section("削除された関数", fx.removed, (f) => unitLink(f.id, `${f.from} 文`)) : null,
       diff.files ? section("追加されたファイル", diff.files.added, (p) => h("li", { class: "item" }, h("button", { class: "link item-label", onclick: () => openFile(p) }, p))) : null,
-      diff.files ? section("なくなったファイル", diff.files.removed, (p) => h("li", { class: "item" }, h("span", { class: "item-label" }, p))) : null,
+      diff.files ? section("削除されたファイル", diff.files.removed, (p) => h("li", { class: "item" }, h("span", { class: "item-label" }, p))) : null,
       items.length ? [h("h4", { class: "sub" }, "観測"), h("ul", { class: "finds plain" }, items)] : null,
       diff.views.length ? [h("h4", { class: "sub" }, "保存した見方"), h("ul", { class: "change-list" }, diff.views.map((v) => h("li", {}, h("button", { class: "link", onclick: () => go("compare", { pivot: v.compare, column: null }) }, viewChange(v)))))] : null,
-      diff.finds.length ? h("p", { class: "note" }, `新しく見つかった気になるところ ${diff.finds.length} 件には、概要で「前回から」の印が付いています。`) : null,
+      diff.finds.length ? h("p", { class: "note" }, `新しく見つかった気になるところ ${diff.finds.length} 件には、概要で「新しい」の印が付いています。`) : null,
       !diff.count ? h("p", { class: "empty" }, "前回確認したときから、変化はありません。") : null,
-      diff.count ? h("div", { class: "actions" }, h("button", { title: "今の状態を基準にして、次からの変化だけを比べます", onclick: markSeen }, "確認済みにする")) : null,
+      diff.count ? h("div", { class: "actions" }, h("button", { title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする")) : null,
     );
   }
 
@@ -487,14 +487,14 @@
   }
 
   function card(d, onclick, title, body) {
-    return h("li", { class: "find" + (isNew(d) ? " fresh" : ""), onclick }, h("div", { class: "find-title" }, isNew(d) ? h("span", { class: "badge fresh" }, "前回から") : null, title), h("div", { class: "find-body" }, body));
+    return h("li", { class: "find" + (isNew(d) ? " fresh" : ""), onclick }, h("div", { class: "find-title" }, isNew(d) ? h("span", { class: "badge fresh", title: "前回確認したあとに見つかりました" }, "新しい") : null, title), h("div", { class: "find-body" }, body));
   }
 
   function ruleCard(d) {
     const p = code(M.featureLabel(d.pivot)), w = code(M.featureLabel(d.with));
     return d.rule === "missing"
-      ? card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " のある所には、たいてい ", w, " もあります"], [`${d.n} か所中 ${d.held} か所。ない場所：`, sites(d.exceptions)])
-      : card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " のそばの ", w, " は、たいてい if や for の外にあります"], [`${d.n} か所すべてにありますが、${d.exceptions.length} か所は if や for の中：`, sites(d.exceptions)]);
+      ? card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " がある場所の多くには、", w, " もあります"], [`${d.n} か所中 ${d.held} か所。ない場所：`, sites(d.exceptions)])
+      : card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " の周りの ", w, " は、多くが if や for の外にあります"], [`${d.n} か所すべてにありますが、${d.exceptions.length} か所は if や for の中：`, sites(d.exceptions)]);
   }
 
   function similarCard(d) {
@@ -537,7 +537,7 @@
       backButton(),
       h("header", {}, h("h2", {}, "片方にしかない名前"), h("span", { class: "meta" }, `${d.rows.length} 個の名前`)),
       h("p", { class: "lead" }, `${d.columns.map((c) => `「${c.title}」`).join("と")}が出した名前を並べました。共通 ${d.shared} 個、片方にしかないもの ${d.missing.length} 個。`),
-      h("p", { class: "desc" }, "それぞれの観測は、お互いを知りません。同じ名前が出ていれば、Adhuc が並べます。片方にしかないことは事実で、問題とは限りません。"),
+      h("p", { class: "desc" }, "各観測はそれぞれ独立して動いており、同じ名前が出たものを Adhuc が並べています。片方にしかないのは事実で、問題とは限りません。"),
       d.partial ? h("p", { class: "note" }, "件数の上限で一部が省かれた観測があるため、一部の名前だけで比べています。") : null,
       h(
         "div",
@@ -570,7 +570,7 @@
   function compareView() {
     const c = comparison();
     const kept = (state.views || []).some((v) => v.compare === ui.pivot);
-    if (!c) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, "これは、いまのコードには見当たりません。コードや観測が変わった可能性があります。"), h("div", { class: "actions" }, saveButton(kept)));
+    if (!c) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, "これは、今のコードには見当たりません。コードや観測が変わった可能性があります。"), h("div", { class: "actions" }, saveButton(kept)));
     const n = c.sites.length;
     const col = c.columns.findIndex((x) => x.feature.id === ui.column);
     const cols = c.columns.slice(0, ui.all ? 40 : 12);
@@ -594,7 +594,7 @@
     const everything = ui.expanded.has("compare:" + ui.pivot);
     c.groups.forEach((g, gi) => {
       if (!everything && drawn >= LIMIT) return;
-      if (c.groups.length > 1) rows.push(h("tr", { class: "group" }, h("td", { colspan: String(cols.length + 2) }, gi === 0 && g.length > 1 ? `最も多い形（${g.length} か所）` : g.length > 1 ? `同じ形（${g.length} か所）` : "ここだけの形（1 か所）")));
+      if (c.groups.length > 1) rows.push(h("tr", { class: "group" }, h("td", { colspan: String(cols.length + 2) }, gi === 0 && g.length > 1 ? `最も多い形（${g.length} か所）` : g.length > 1 ? `別の形（${g.length} か所）` : "ここだけの形（1 か所）")));
       for (const s of g) {
         if (!everything && drawn++ >= LIMIT) break;
         const odd = oddSite(c, s, col);
@@ -623,8 +623,8 @@
         ? h(
             "details",
             { class: "evidence", open: true },
-            h("summary", {}, `根拠：${n} か所の周り`),
-            h("p", { class: "desc" }, `各行が 1 か所です。列は、その文と、同じ { } の中で後に続く文（次の ${M.featureLabel(c.pivot)} まで）にあるもの。● は直接、○ は if や for の中、· はなし。左の丸い印は周りの形で、同じ印は同じ形、黄色は多数と違う場所です。列の名前をクリックすると、それに注目します。`),
+            h("summary", {}, `内訳：${n} か所の周り`),
+            h("p", { class: "desc" }, `各行が 1 か所です。列は、その文と、同じ { } の中で後に続く文（次の ${M.featureLabel(c.pivot)} まで）にあるもの。● は直接、○ は if や for の中、· はなし。左の丸い印は周りの形で、同じ印は同じ形です。黄色は、最も多い形と違う場所（列を選んだときは、その列で多い側と違う場所）です。列の名前をクリックすると、それに注目します。`),
             h("div", { class: "table-wrap" }, h("table", { class: "matrix" }, h("thead", {}, head), h("tbody", {}, rows))),
             c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
             c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる要素だけにする" : `ほかの要素も表示（全 ${c.columns.length} 列）`) : null,
@@ -638,7 +638,7 @@
     const f = model && model.features.get(ui.pivot);
     const v = (state.views || []).find((x) => x.compare === ui.pivot);
     return kept
-      ? h("button", { class: "secondary", title: "棚から外します（.adhuc/views.json から消します）", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "保存済み（外す）")
+      ? h("button", { class: "secondary", title: "保存済みです。棚から外します（.adhuc/views.json から消します）", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "見方から外す")
       : h("button", { title: "棚に残し、コードが変わるたびに数え直します（.adhuc/views.json に保存）", onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : v ? v.title : ui.pivot }) }, "見方として保存");
   }
 
@@ -671,7 +671,7 @@
     if (!diff || !diff.functions) return null;
     if (diff.functions.added.some((f) => f.id === u.id)) return "前回から：新しく追加";
     const c = diff.functions.changed.find((f) => f.id === u.id);
-    return c ? `前回から：${c.from === c.to ? "書き方が変化" : `${c.from} → ${c.to} 文`}` : null;
+    return c ? `前回から：変更（${c.from === c.to ? "書き方" : `${c.from} → ${c.to} 文`}）` : null;
   }
 
   function unitView(u) {
@@ -744,7 +744,7 @@
     return h(
       "li",
       { class: "item" + (first && first.severity ? " " + first.severity : "") },
-      first && first.severity ? h("span", { class: "sev" }, SEVERITY[first.severity] || first.severity) : null,
+      first && first.severity ? h("span", { class: "sev", title: "観測プログラムが付けた重要度（コードの良し悪しを Adhuc が判定したものではありません）" }, SEVERITY[first.severity] || first.severity) : null,
       h("div", { class: "item-main" }, h("span", { class: "item-label" }, first ? first.label + value : M.featureLabel(f)), h("span", { class: "item-where" }, `${f.title}${f.listLabel && f.listLabel !== f.title ? " · " + f.listLabel : ""}${mine.length > 1 ? ` · ${mine.length} 件` : ""}`)),
       chip(f),
     );
@@ -774,7 +774,7 @@
       backButton(),
       h("header", {}, h("h2", {}, "書き方が似ている 2 つの関数"), h("span", { class: "meta" }, `共通度 ${Math.round(s * 100)}%`)),
       h("p", { class: "lead" }, `${M.unitLabel(a)} と ${M.unitLabel(b)} は、書き方の要素 ${shared.length} 個が共通しています。`),
-      h("p", { class: "desc" }, "呼び出し・代入・構文と観測の結果を比べています（珍しいものほど重く数えます）。同じ処理を別の形で書いているのか、意図して分けているのかは、コードを見て判断してください。"),
+      h("p", { class: "desc" }, "書き方の近さは、呼び出し・代入・構文と観測の結果から数えています（珍しい要素ほど重く数えます）。同じ役割かどうかは、コードを見て判断してください。"),
       h("h4", { class: "sub" }, `共通している書き方（${shared.length} 個）`),
       h("div", { class: "chips" }, shared.slice(0, 40).map((f) => chip(f))),
       h("h4", { class: "sub" }, "片方にだけある書き方"),
@@ -809,11 +809,11 @@
       return h(
         "li",
         { class: "item" + (it.severity ? " " + it.severity : "") },
-        it.severity ? h("span", { class: "sev" }, SEVERITY[it.severity] || it.severity) : null,
+        it.severity ? h("span", { class: "sev", title: "観測プログラムが付けた重要度（コードの良し悪しを Adhuc が判定したものではありません）" }, SEVERITY[it.severity] || it.severity) : null,
         h(
           "div",
           { class: "item-main" },
-          h("span", {}, isFresh ? h("span", { class: "badge fresh" }, "前回から") : null, it.path ? h("button", { class: "link item-label", title: `${it.path}${it.line ? ":" + it.line : ""} を開く`, onclick: () => openFile(it.path, it.line) }, it.label) : h("span", { class: "item-label" }, it.label)),
+          h("span", {}, isFresh ? h("span", { class: "badge fresh", title: "前回確認したあとに加わりました" }, "新しい") : null, it.path ? h("button", { class: "link item-label", title: `${it.path}${it.line ? ":" + it.line : ""} を開く`, onclick: () => openFile(it.path, it.line) }, it.label) : h("span", { class: "item-label" }, it.label)),
           it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}${u && u.kind !== "file" && M.unitLabel(u) !== it.label ? " · " + M.unitLabel(u) : ""}${it.key && it.key !== it.label ? " · " + it.key : ""}`) : null,
         ),
         valued ? h("div", { class: "item-bar" }, fill(it.value / max), h("span", { class: "item-value" }, fmt(it.value))) : null,
@@ -889,7 +889,7 @@
     const lead = cut >= 0 && cut < desc.length - 1 ? desc.slice(0, cut + 1) : desc;
     const rest = lead.length < desc.length ? desc.slice(lead.length).trim() : "";
     const cov = ob.coverage;
-    const facts = [cov ? `見たファイル ${cov.listed.toLocaleString()} · 読んだファイル ${cov.read.toLocaleString()}` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
+    const facts = [cov ? `一覧で確認したファイル ${cov.listed.toLocaleString()} · 中身まで読んだファイル ${cov.read.toLocaleString()}` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
     return h(
       "article",
       { class: "details" },
@@ -905,9 +905,9 @@
         ob.tooLarge && ob.tooLarge.length ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`) : null,
         ob.unparsed && ob.unparsed.length ? h("p", { class: "note", title: ob.unparsed.join("\n") }, `${ob.unparsed.length} 個のファイルは構造を読めず、この結果に含まれていません`) : null,
         ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
-        h("p", { class: "facts", title: "観測が見たファイル（files()）と読んだファイル（read()）の数。何を見たかの情報で、成否の判定ではありません" }, facts.join(" · ")),
+        h("p", { class: "facts", title: "観測が一覧で確認したファイル数と、中身まで読んだファイル数です。対象範囲を示す情報で、成否の判定ではありません" }, facts.join(" · ")),
         ob.path ? h("p", { class: "facts" }, h("button", { class: "link", title: ob.path, onclick: () => vscode.postMessage({ type: "openObserver", path: ob.path }) }, "観測プログラムを開く")) : null,
-        ob.source === "project" ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "このプロジェクトの観測を実行しないようにする")) : null,
+        ob.source === "project" ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "実行の許可を取り消す")) : null,
       ),
     );
   }
@@ -931,7 +931,7 @@
       p.trusted && p.permission === "denied" ? h("p", { class: "note" }, "以前は「許可しない」を選んでいます。必要であれば下から許可できます。") : null,
       h("ul", { class: "items" }, pending.map((o) => h("li", { class: "item" }, h("div", { class: "item-main" }, h("button", { class: "link item-label", title: o.path, onclick: () => vscode.postMessage({ type: "openObserver", path: o.path }) }, `${o.id}.star`))))),
       h("div", { class: "actions" }, actions),
-      h("p", { class: "facts" }, "観測は、ファイルを読むことしかできない隔離された環境で、時間とメモリの上限つきで動きます。許可はこのフォルダーに記録され、あとから追加・変更された観測にも適用されます。"),
+      h("p", { class: "facts" }, "観測は、ファイルを読むことしかできない隔離された環境で、時間とメモリの上限つきで動きます。許可はこのフォルダー単位で記録され（リポジトリには書き込みません）、あとから追加・変更された観測にも適用されます。"),
     );
   }
 
@@ -950,7 +950,7 @@
         "button",
         { class: "tile home" + (ui.panel === "home" || ui.panel === "changes" ? " on" : ""), title: "前回からの変化と、気になるところの一覧", onclick: () => go("home", null, "root") },
         h("span", { class: "tile-title" }, "概要"),
-        h("span", { class: "tile-value" }, fmt(found.length), h("span", { class: "unit" }, "件")),
+        h("span", { class: "tile-value" }, fmt(found.length), h("span", { class: "unit" }, "件"), h("span", { class: "tile-state" }, " 気になる")),
         changes ? h("span", { class: "tile-delta", title: `前回から ${changes} 件の変化` }, "変化あり") : null,
       ),
     ]);
@@ -962,7 +962,7 @@
         "button",
         { class: "tile view" + (ui.panel === "compare" && ui.pivot === v.compare ? " on" : ""), title: `保存した見方：${v.title}（クリックで比較を開く）`, onclick: () => go("compare", { pivot: v.compare, column: null }, "root") },
         h("span", { class: "tile-title" }, h("span", { class: "tile-kind" }, "見方"), v.title),
-        c ? h("span", { class: "tile-value" }, fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, ` ${c.groups.length} 通り`)) : h("span", { class: "tile-value" }, h("span", { class: "tile-state" }, "見当たらない")),
+        c ? h("span", { class: "tile-value" }, fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, `・形 ${c.groups.length} 通り`)) : h("span", { class: "tile-value" }, h("span", { class: "tile-state" }, "見当たらない")),
         ch && ch.to.n !== ch.from.n ? h("span", { class: "tile-delta", title: "前回から" }, signed(ch.to.n - ch.from.n)) : ch ? h("span", { class: "tile-delta", title: "前回から" }, "形が変化") : null,
       );
     });
@@ -987,7 +987,7 @@
         h(
           "button",
           { class: `tile pending ${ui.panel === "project" ? "on" : ""}`, title: "このリポジトリに含まれる観測です。クリックして確認・許可できます", onclick: () => go("project", null, "root") },
-          h("span", { class: "tile-title" }, h("span", { class: "tile-kind" }, trusted ? STATUS.pending : "制限モード"), "プロジェクトの観測"),
+          h("span", { class: "tile-title" }, trusted ? "未許可の観測" : "実行しない観測（制限モード）"),
           h("span", { class: "tile-value" }, fmt(n), h("span", { class: "unit" }, "個")),
         ),
       );
@@ -1048,25 +1048,25 @@
     };
     if (!legendOpen()) {
       legendEl.className = "legend closed";
-      legendEl.replaceChildren(h("button", { class: "secondary legend-open", title: "星図の見かた", onclick: () => ((ui.legend = true), persist(), renderLegend()) }, "見かた"));
+      legendEl.replaceChildren(h("button", { class: "secondary legend-open", title: "星図の凡例を開く", onclick: () => ((ui.legend = true), persist(), renderLegend()) }, "凡例"));
       return;
     }
     const row = (sym, text) => h("li", {}, h("span", { class: "sym" }, sym), text);
     legendEl.className = "legend";
     legendEl.replaceChildren(
-      h("header", {}, h("strong", {}, "星図の見かた"), h("span", { class: "spacer" }), h("button", { class: "link", title: "閉じる（右上の「見かた」でまた開けます）", onclick: close }, "×")),
+      h("header", {}, h("strong", {}, "星図の凡例"), h("span", { class: "spacer" }), h("button", { class: "link", title: "閉じる（左上の「凡例」でまた開けます）", onclick: close }, "×")),
       h(
         "ul",
         {},
-        row("●", "星：関数。大きいほど文が多く、周りの輪が多いほど入れ子が深い"),
+        row("●", "星：関数。大きいほど文が多く、周りの細い輪が多いほど入れ子が深い"),
         row("○", "小さな円：TypeScript / JavaScript のファイル"),
         row("◇", "ひし形：そのほかのファイル（中の関数は読まず、ファイル単位）"),
-        row("色", "フォルダー。同じフォルダーは同じ色"),
+        row("■", "色：フォルダー。同じフォルダーは同じ色"),
         row("―", "線：書き方が似ている関数どうし"),
-        row("⇄", "位置：上の「並べ方」で、書かれた場所 ⇄ 書き方の似かた"),
-        diff && !diff.first ? row("◌", "輪の印：前回から追加（実線）・変化（点線）した関数") : null,
+        row("⇄", "位置：上の「並べ方」で、書かれた場所 ⇄ 書き方の近さを切り替え"),
+        diff && !diff.first ? row("◌", "外側の色付きの輪：前回から追加（実線）・変更（点線）した関数") : null,
       ),
-      h("p", {}, "クリック：詳しく見る · ダブルクリック：コードを開く · ドラッグ・ホイール：移動・拡大"),
+      h("p", {}, "クリック：詳しく見る ／ ダブルクリック：コードを開く ／ ドラッグ・ホイール：移動・拡大"),
     );
   }
 
@@ -1104,7 +1104,7 @@
     const oldShelf = document.querySelector(".shelf");
     if (oldShelf) shelfScroll = oldShelf.scrollLeft;
 
-    const slider = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(ui.place * 100)), class: "place", "aria-label": "並べ方", title: "星の並べ方を切り替えます。左は同じフォルダー・ファイルごとに集まり、右は書き方の似た関数どうしが引き寄せ合います" });
+    const slider = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(ui.place * 100)), class: "place", "aria-label": "並べ方", title: "星の並べ方を切り替えます。左は同じフォルダー・ファイルごとに集まり、右は書き方の近い関数どうしが引き寄せ合います" });
     const onPlace = () => {
       ui.place = Number(slider.value) / 100;
       persist();
@@ -1118,7 +1118,7 @@
       { class: "top" },
       h("div", { class: "brand", title: "概要へ", onclick: () => go("home", null, "root") }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "コードを、みせものに。")),
       h("span", { class: "spacer" }),
-      report ? h("label", { class: "placer" }, h("span", { class: "placer-name" }, "並べ方"), h("span", {}, "書かれた場所"), slider, h("span", {}, "書き方の似かた")) : null,
+      report ? h("label", { class: "placer" }, h("span", { class: "placer-name" }, "並べ方"), h("span", {}, "書かれた場所"), slider, h("span", {}, "書き方の近さ")) : null,
       h("span", { class: "meta running" }, state.running ? "観測中…" : ""),
       h("button", { class: "secondary", title: "拡大・移動した星図を、全体が収まる位置に戻します", onclick: () => map && map.fit() }, "全体表示"),
       h("button", { class: "secondary", title: "今のコードを読み直して、星図と結果を最新にします（ふだんはファイルの保存で自動）", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),
