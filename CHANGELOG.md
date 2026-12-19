@@ -14,6 +14,8 @@
 
 拡張機能のサイズは、構文解析の仕組みが加わったため約 32 MB になりました。
 
+Pre-release として公開しています。VS Code Marketplace では「プレリリースのインストール」（インストール済みなら「プレリリース バージョンへの切り替え」）か、`code --install-extension otonasi-muonn.adhuc --pre-release` で入ります。通常の「Install」では 0.2.0 のままです。AI エージェント用のスキルは v4 になりました（設定済みなら、Adhuc の起動時に更新を勧めます）。
+
 ## 0.2.0 — Preview
 
 通常のリリースとして公開しました。機能は 0.1.0 と同じです。

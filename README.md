@@ -50,9 +50,9 @@ Adhuc を開くと、たとえば「`ctx.beginPath()` の後には 13 か所中 
 
 ## はじめかた
 
-1. **インストール**（どちらか）
-   - VS Code Marketplace：拡張機能ビューで「Adhuc」を検索し、「Install」を押す（またはターミナルで `code --install-extension otonasi-muonn.adhuc`）。
-   - [GitHub Releases](https://github.com/otonasi-muonn/Adhuc/releases/latest) から `adhuc-<バージョン>.vsix` をダウンロードし、VS Code の拡張機能ビューの「…」→「VSIX からのインストール…」で選ぶ（またはターミナルで `code --install-extension adhuc-<バージョン>.vsix`）。
+1. **インストール**（どちらか）。この README の内容（星図・気付き・比べる）は 0.3.0 で、**Pre-release** として公開しています。通常の「Install」で入るのは、ファイルの地図だけの 0.2.0 です。
+   - VS Code Marketplace：拡張機能ビューで「Adhuc」を検索し、「Install」の横の ▾ から「プレリリースのインストール」（Install Pre-Release）を選ぶ。インストール済みなら「プレリリース バージョンへの切り替え」（Switch to Pre-Release Version）。ターミナルでは `code --install-extension otonasi-muonn.adhuc --pre-release`。
+   - [GitHub Releases](https://github.com/otonasi-muonn/Adhuc/releases) から `adhuc-<バージョン>.vsix` をダウンロードし、VS Code の拡張機能ビューの「…」→「VSIX からのインストール…」で選ぶ（またはターミナルで `code --install-extension adhuc-<バージョン>.vsix`）。
 2. **フォルダーを開く**。初回は Adhuc のパネルが自動で開きます。次からはステータスバーの「Adhuc」から開けます。
 
 VS Code 1.90 以降で動きます。ほかに入れるものはありません（観測を動かすエンジンは拡張機能に入っています）。
