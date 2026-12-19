@@ -229,6 +229,16 @@ test("changes since the user last looked compare only like with like", () => {
   assert.ok(loc.metric && loc.metric.to !== loc.metric.from, "the line count moved");
   assert.deepEqual(ch.views.map((v) => [v.compare, v.from.groups, v.to.groups]), [["call:ctx.beginPath", 3, 2]], "the saved view counts differently");
 
+  // A changed condition: the same calls and as many statements, another line.
+  fs.writeFileSync(path.join(s.project, "src/loading.ts"), fs.readFileSync(path.join(s.project, "src/loading.ts"), "utf8").replace("if (!graph) {", "if (!graph || graph.empty) {"));
+  const edited = run();
+  assert.deepEqual(M.changes(after.snap, edited.snap).functions.changed.map((f) => f.id), ["src/loading.ts::onGraph"]);
+  // A summary kept before first lines were part of it still compares the rest.
+  const older = JSON.parse(JSON.stringify(after.snap));
+  for (const id of Object.keys(older.units)) older.units[id] = older.units[id].slice(0, 2);
+  assert.equal(M.changes(older, edited.snap).functions.changed.length, 0, "no first lines then, so a changed line cannot be told");
+  assert.equal(M.changes(older, after.snap).count, 0);
+
   // The observer fails: a change of state, not a drop to zero, and the last
   // good result stays the baseline.
   const failed = JSON.parse(JSON.stringify(after.report));

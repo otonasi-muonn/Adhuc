@@ -13,6 +13,9 @@
 
   const SOURCE = /\.(go|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|dart|lua|scala|ex|exs|hs|sh|ps1|star|zig|gd|css|scss|html|sql)$/i;
   const MAX_FUNCTIONS = 2500;
+  const ANIMATED_TICKS = 2; // simulation steps per frame while the user watches the map form
+  const BIRTH_MS = 900;
+  const PULSE_MS = 2400;
 
   const parentDir = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
@@ -40,14 +43,20 @@
       neighbours: null,
       marks: new Map(), // unit index -> "new" | "changed": since the user last looked
       saved: null, // the view before a comparison was framed, to come back to
+      pace: Infinity, // simulation steps per frame at most
+      bornUntil: 0, // new stars are growing until then
     };
 
     // ---- scene -------------------------------------------------------------
 
+    // setModel shows a new report. opts.animate lets the user watch the map
+    // take shape (the tour; a first look), instead of settling it first.
     function setModel(model, opts) {
+      const o = opts || {};
       const prevFeats = new Map();
       if (st.model) for (const u of st.model.units) prevFeats.set(u.id, [...u.feats.keys()].sort().join("\n"));
       for (const n of st.nodes) st.positions.set(n.id, { x: n.x, y: n.y });
+      const update = st.positions.size > 0;
       st.model = model;
       st.neighbours = M.neighbours(model, { k: 5, min: 0.14 });
       const now = performance.now();
@@ -57,16 +66,60 @@
           if (before !== undefined && before !== [...u.feats.keys()].sort().join("\n")) st.changed.set(u.id, now);
         }
       build();
-      if (opts && opts.place !== undefined) st.place = opts.place;
+      if (o.place !== undefined) st.place = o.place;
       applyPlace();
-      // Settle most of the way before the first frame, then animate the rest.
       const fresh = st.nodes.filter((n) => !st.positions.has(n.id)).length / Math.max(1, st.nodes.length);
+      // New stars are born where they appear.
+      // On a first look, they light up one after another.
+      const stagger = o.animate && !update ? 700 : 0;
+      if (update || o.animate) for (const n of st.nodes) if (n.type !== "dir" && !st.positions.has(n.id)) n.born = now + S.hash(n.id) * stagger;
+      st.bornUntil = now + stagger + BIRTH_MS;
+      // After a change in the code, the stars whose code did not change hold
+      // their place: only new and changed ones move, so what moves is what
+      // changed. Moving the slider lets them all go again (setPlace).
+      if (fresh <= 0.5) hold((n) => st.positions.has(n.id) && !(n.unit && st.changed.has(n.id)));
       st.sim.alpha = fresh > 0.5 ? 1 : 0.35;
-      const budget = performance.now() + (fresh > 0.5 ? 220 : 40);
-      while (!st.sim.done() && performance.now() < budget) st.sim.tick();
+      st.pace = o.animate ? ANIMATED_TICKS : Infinity;
+      if (!o.animate) {
+        // Settle most of the way before the first frame, then animate the rest.
+        const budget = performance.now() + (fresh > 0.5 ? 220 : 40);
+        while (!st.sim.done() && performance.now() < budget) st.sim.tick();
+      }
       if (!st.touched) fit(false);
       st.autofit = !st.touched;
       kick();
+    }
+
+    // hold keeps the chosen nodes where they are (a settled layout is not
+    // exactly at rest: heating it again would move everything a little);
+    // release lets them go.
+    function hold(which) {
+      for (const n of st.nodes) {
+        if (n.pinned || !which(n)) continue;
+        n.held = true;
+        n.pinned = true;
+      }
+    }
+
+    function release() {
+      for (const n of st.nodes) {
+        if (!n.held) continue;
+        n.held = false;
+        n.pinned = false;
+      }
+    }
+
+    // reset forgets where everything was (another project is shown).
+    function reset() {
+      st.positions.clear();
+      st.changed.clear();
+      st.nodes = [];
+      st.model = null;
+      st.saved = null;
+      st.touched = false;
+      st.selected = st.hover = null;
+      st.marks = new Map();
+      st.overlay = st.rawOverlay = null;
     }
 
     function build() {
@@ -166,9 +219,19 @@
       // The largest functions are named at any zoom: landmarks to follow
       // when the stars move.
       shown.slice(0, 8).forEach((u) => (byUnit.get(u.index).landmark = true));
+      // A function left off a crowded map is found at the star it is written
+      // in, or else its file: selecting, framing and lighting it land there.
+      const drawn = new Set(shown.map((u) => u.index));
+      for (const u of fns.slice(MAX_FUNCTIONS)) {
+        let p = u.parent;
+        while (p >= 0 && !drawn.has(p)) p = m.units[p].parent;
+        const at = p >= 0 ? byUnit.get(p) : byUnit.get(m.files.get(u.path).unit);
+        if (at) byUnit.set(u.index, at);
+      }
       st.nodes = nodes;
       st.links = links;
       st.byUnit = byUnit;
+      st.overlay = onMap(st.rawOverlay);
       st.sim = S.create(nodes, links, { charge: -26, gravity: 0.012 });
       for (const n of nodes) if (n.type === "dir" && !n.path) n.pinned = true, (n.x = 0), (n.y = 0);
       if (st.selected && !st.nodes.some((n) => n.id === st.selected.id)) st.selected = null;
@@ -189,10 +252,12 @@
       for (const n of st.nodes) if (n.type === "fn") n.gravity = 0.002 + t * 0.006;
     }
 
-    function setPlace(t) {
+    function setPlace(t, opts) {
       st.place = t;
+      release();
       applyPlace();
       st.sim.heat(0.5);
+      if (opts && opts.animate) st.pace = ANIMATED_TICKS;
       kick();
     }
 
@@ -211,19 +276,22 @@
       let busy = false;
       if (st.sim && !st.sim.done() && !document.hidden) {
         const until = performance.now() + 10;
+        let ticks = 0;
         do st.sim.tick();
-        while (!st.sim.done() && performance.now() < until);
+        while (!st.sim.done() && performance.now() < until && ++ticks < st.pace);
         busy = true;
         // Until the user moves the view, it follows the layout as it settles.
         if (st.autofit && !st.touched) fit(false, true);
-      }
+      } else st.pace = Infinity;
+      // A pulse that has run its course goes before drawing: the last frame
+      // drawn stays on screen once nothing moves.
+      const now = performance.now();
+      for (const [id, t] of st.changed) if (now - t >= PULSE_MS) st.changed.delete(id);
       draw();
       // When the layout comes to rest, frame it, unless the user moved the view.
       if (st.wasBusy && !busy && !st.touched) fit(true);
       st.wasBusy = busy;
-      const now = performance.now();
-      for (const [id, t] of st.changed) if (now - t > 2400) st.changed.delete(id);
-      if (busy || st.changed.size) kick();
+      if (busy || st.changed.size || now < st.bornUntil) kick();
     }
 
     function resize() {
@@ -371,8 +439,10 @@
         const emph = focus ? focus.get(n.unit.index) : undefined;
         const dim = focus && emph === undefined;
         const g = sprite(emphHue(n, emph, ov), c);
-        const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0));
-        ctx.globalAlpha = dim ? 0.18 : c.light ? 0.5 : 0.85;
+        const b = growth(n, now);
+        // A star being born flares a little before it settles.
+        const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0)) * (b < 1 ? b * (1 + (1 - b) * 1.6) : 1);
+        ctx.globalAlpha = (dim ? 0.18 : c.light ? 0.5 : 0.85) * b;
         ctx.drawImage(g, n.x - glow, n.y - glow, glow * 2, glow * 2);
       }
       ctx.globalCompositeOperation = "source-over";
@@ -380,18 +450,19 @@
         if (n.type === "dir") continue;
         const emph = focus ? focus.get(n.unit.index) : undefined;
         const dim = focus && emph === undefined;
+        const b = growth(n, now);
         if (n.type === "file") {
-          ctx.globalAlpha = dim ? 0.25 : 0.85;
+          ctx.globalAlpha = (dim ? 0.25 : 0.85) * b;
           ctx.strokeStyle = emph ? emphColor(emph, c) : color(n.hue, 62, 1, c);
           ctx.lineWidth = (emph ? 2 : 1.2) * px;
           ctx.beginPath();
-          if (n.parsed) ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
-          else diamond(n.x, n.y, n.r);
+          if (n.parsed) ctx.arc(n.x, n.y, n.r * b, 0, Math.PI * 2);
+          else diamond(n.x, n.y, n.r * b);
           ctx.stroke();
           continue;
         }
-        const core = Math.max(1.2 * px, n.r * 0.42);
-        ctx.globalAlpha = dim ? 0.3 : 1;
+        const core = Math.max(1.2 * px, n.r * 0.42) * b;
+        ctx.globalAlpha = (dim ? 0.3 : 1) * b;
         ctx.fillStyle = emph ? emphColor(emph, c) : color(n.hue, c.light ? 50 : 82, 1, c);
         ctx.beginPath();
         ctx.arc(n.x, n.y, core, 0, Math.PI * 2);
@@ -419,12 +490,12 @@
         }
         const changed = st.changed.get(n.id);
         if (changed) {
-          const p = (now - changed) / 2400;
+          const p = Math.min(1, (now - changed) / PULSE_MS);
           ctx.strokeStyle = c.accent;
           ctx.globalAlpha = 1 - p;
           ctx.lineWidth = 1.5 * px;
           ctx.beginPath();
-          ctx.arc(n.x, n.y, n.r + 4 + p * 18, 0, Math.PI * 2);
+          ctx.arc(n.x, n.y, n.r + (4 + p * 18) * px, 0, Math.PI * 2);
           ctx.stroke();
         }
       }
@@ -462,11 +533,23 @@
       labels(c, focus);
     }
 
+    // growth: 0 to 1 while a new star is born, then 1.
+    function growth(n, now) {
+      if (!n.born) return 1;
+      const p = (now - n.born) / BIRTH_MS;
+      if (p >= 1) {
+        n.born = 0;
+        return 1;
+      }
+      return 1 - Math.pow(1 - Math.max(0, p), 3);
+    }
+
     function emphHue(n, emph, ov) {
       if (!emph) return n.hue;
       if (emph.sev === "error") return 0;
       if (emph.sev === "warning") return 30;
-      if (ov && ov.kind === "compare") return 45;
+      // In a comparison only the places that differ glow yellow.
+      if (ov && ov.kind === "compare") return emph.odd ? 45 : n.hue;
       return n.hue;
     }
 
@@ -500,8 +583,9 @@
       const font = getComputedStyle(document.body).getPropertyValue("--vscode-font-family") || "sans-serif";
       ctx.textBaseline = "middle";
       const want = [];
+      const now = performance.now();
       for (const n of st.nodes) {
-        if (n.type === "dir") continue;
+        if (n.type === "dir" || (n.born && n.born > now)) continue;
         const s = toScreen(n);
         if (s.x < -50 || s.y < -20 || s.x > st.size.w + 50 || s.y > st.size.h + 20) continue;
         // A few highlighted places are all named; many (the changes since
@@ -718,8 +802,31 @@
     // ---- overlays -----------------------------------------------------------
 
     function setOverlay(ov) {
-      st.overlay = ov;
+      st.rawOverlay = ov;
+      st.overlay = onMap(ov);
       kick();
+    }
+
+    // onMap moves what an overlay says about functions left off the map to
+    // the stars that stand for them.
+    const SEV = { info: 1, warning: 2, error: 3 };
+    function onMap(ov) {
+      if (!ov || !ov.units || !st.hidden) return ov;
+      const key = (ui) => {
+        const n = st.byUnit.get(ui);
+        return n && n.unit ? n.unit.index : ui;
+      };
+      const units = new Map();
+      for (const [ui, e] of ov.units) {
+        const k = key(ui), was = units.get(k);
+        units.set(k, was ? Object.assign({}, was, { w: Math.max(was.w || 0, e.w || 0), odd: was.odd || e.odd, sev: (SEV[e.sev] || 0) > (SEV[was.sev] || 0) ? e.sev : was.sev }) : e);
+      }
+      const out = Object.assign({}, ov, { units });
+      if (ov.sites) {
+        out.sites = new Map();
+        for (const [ui, list] of ov.sites) out.sites.set(key(ui), [...(out.sites.get(key(ui)) || []), ...list]);
+      }
+      return out;
     }
 
     function setMarks(marks) {
@@ -742,7 +849,7 @@
       kick();
     }
 
-    return { setModel, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: () => ((st.saved = null), fit(true)), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
+    return { setModel, reset, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: () => ((st.saved = null), fit(true)), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
   }
 
   // sigil draws a site's make-up: one spoke per column, solid when the

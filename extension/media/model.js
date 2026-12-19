@@ -377,7 +377,11 @@
         // Small rules with few exceptions are the surprising ones; a pattern
         // repeated hundreds of times is regular, not news.
         const tests = regions.every((r) => TEST_FILE.test(m.stmts[r.s].file)) ? 0.5 : 1;
-        const score = (held / n) * Math.log2(1 + Math.min(n, 12)) * specific * tests * (f.family === "observer" || c.family === "observer" ? 1.5 : 1);
+        // Two things that are nearly always in one statement are one way of
+        // writing (dispatchEvent(new Event(…)), or an observer marking the
+        // very line of a call): their exceptions say little about the code.
+        const same = rule === "missing" ? regions.filter((r) => r.around.get(id) === SAME).length / held : 0;
+        const score = (held / n) * Math.log2(1 + Math.min(n, 12)) * specific * tests * (same >= 0.8 ? 0.35 : 1) * (f.family === "observer" || c.family === "observer" ? 1.5 : 1);
         best.push({
           type: "rule",
           rule,
@@ -639,11 +643,13 @@
     const o = opts || {};
     const structure = !!(m.syntax && m.syntax.status === "ok");
     const units = {};
+    // A function's own statements: how many, what they call and assign, and
+    // the first line of each (so a changed condition or value counts too).
     if (structure)
       for (const u of m.units) {
         if (u.kind === "file") continue;
         const own = [...u.feats.keys()].filter((id) => !id.startsWith("o:")).sort();
-        units[u.id] = [u.stmts.length, hash(own.join("\n"))];
+        units[u.id] = [u.stmts.length, hash(own.join("\n")), hash(u.stmts.map((i) => m.stmts[i].text).join("\n"))];
       }
     const files = {};
     const list = report.files || [];
@@ -694,10 +700,11 @@
     else if (base.engine !== cur.engine) out.structure = "method";
     else {
       const fx = { added: [], removed: [], changed: [] };
-      for (const [id, [n, h]] of Object.entries(cur.units)) {
+      for (const [id, [n, h, t]] of Object.entries(cur.units)) {
         const b = base.units[id];
         if (!b) fx.added.push({ id, to: n });
-        else if (b[0] !== n || b[1] !== h) fx.changed.push({ id, from: b[0], to: n });
+        // A summary from before the first lines were kept has no b[2].
+        else if (b[0] !== n || b[1] !== h || (b[2] !== undefined && b[2] !== t)) fx.changed.push({ id, from: b[0], to: n });
       }
       for (const [id, [n]] of Object.entries(base.units)) if (!cur.units[id]) fx.removed.push({ id, from: n });
       out.functions = fx;
@@ -781,7 +788,7 @@
 
   function unitLabel(u) {
     if (u.kind === "file") return u.path.split("/").pop();
-    return u.name || `無名関数（${u.line} 行目）`;
+    return u.name || `名前のない関数（${u.line} 行目）`;
   }
 
   const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, REL: { SAME, INSIDE, NEXT, DEEP } };
