@@ -38,6 +38,8 @@
       sprites: new Map(),
       positions: new Map(), // id -> {x, y}, kept across reports
       neighbours: null,
+      marks: new Map(), // unit index -> "new" | "changed": since the user last looked
+      saved: null, // the view before a comparison was framed, to come back to
     };
 
     // ---- scene -------------------------------------------------------------
@@ -152,6 +154,18 @@
           nb.best = Math.max(nb.best || 0, s);
         }
       });
+      // Directories are named on the map by what they hold.
+      for (const n of nodes) {
+        if (n.type === "dir") continue;
+        let d = dirs.get(parentDir(n.unit.path));
+        while (d) {
+          d.holds = (d.holds || 0) + 1;
+          d = d.path ? dirs.get(parentDir(d.path)) : null;
+        }
+      }
+      // The largest functions are named at any zoom: landmarks to follow
+      // when the stars move.
+      shown.slice(0, 8).forEach((u) => (byUnit.get(u.index).landmark = true));
       st.nodes = nodes;
       st.links = links;
       st.byUnit = byUnit;
@@ -392,6 +406,17 @@
             ctx.stroke();
           }
         }
+        const mark = st.marks.get(n.unit.index);
+        if (mark && !dim) {
+          ctx.strokeStyle = c.accent;
+          ctx.globalAlpha = 0.75;
+          ctx.lineWidth = 1.2 * px;
+          ctx.setLineDash(mark === "new" ? [] : [2.5 * px, 2.5 * px]);
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + 3 * px, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
         const changed = st.changed.get(n.id);
         if (changed) {
           const p = (now - changed) / 2400;
@@ -479,33 +504,67 @@
         if (n.type === "dir") continue;
         const s = toScreen(n);
         if (s.x < -50 || s.y < -20 || s.x > st.size.w + 50 || s.y > st.size.h + 20) continue;
-        const special = n === st.selected || n === st.hover || (focus && focus.has(n.unit.index));
-        const rank = special ? 1e9 : n.type === "file" ? n.r * view.k * 0.5 - 2 : n.r * view.k;
+        // A few highlighted places are all named; many (the changes since
+        // the last visit) go first but give way where names would overlap.
+        const lit = focus && focus.has(n.unit.index);
+        const special = n === st.selected || n === st.hover || (lit && focus.size <= 12);
+        const rank = special ? 1e9 : lit ? 1e7 + n.r : n.landmark && !focus ? 1e6 + n.r : n.type === "file" ? n.r * view.k * 0.5 - 2 : n.r * view.k;
         if (!special && rank < (n.type === "file" ? 8 : 9)) continue;
         want.push({ n, s, rank, special });
       }
       want.sort((a, b) => b.rank - a.rank);
-      for (const { n, s, special } of want.slice(0, 160)) {
+      // The selected and hovered names go first; directory names next, while
+      // stars are still arranged by folder (by likeness, a folder's stars
+      // drift apart and its name would sit among others).
+      for (const w of want) if (w.rank >= 1e9) place(w);
+      const t = st.place;
+      if (t < 0.65 && !focus) {
+        const dirs = st.nodes
+          .filter((n) => n.type === "dir" && n.path && n.holds >= 4)
+          .map((n) => ({ n, s: toScreen(n) }))
+          .filter(({ s }) => s.x > 0 && s.y > 0 && s.x < st.size.w && s.y < st.size.h)
+          .sort((a, b) => b.n.holds - a.n.holds);
+        ctx.font = `600 11px ${font}`;
+        ctx.textAlign = "center";
+        for (const { n, s } of dirs.slice(0, 40)) {
+          const text = n.path.split("/").pop() + "/";
+          const tw = ctx.measureText(text).width;
+          const box = { x0: s.x - tw / 2 - 3, y0: s.y - 8, x1: s.x + tw / 2 + 3, y1: s.y + 8 };
+          if (hits(box)) continue;
+          placed.push(box);
+          ctx.globalAlpha = Math.min(1, (0.65 - t) / 0.3) * 0.75;
+          // A folder with files of its own has their colour; one with only folders, none.
+          const own = st.hues.get(n.path);
+          ctx.fillStyle = own === undefined ? c.muted : color(own, c.light ? 40 : 78, 1, c);
+          ctx.fillText(text, s.x, s.y);
+        }
+        ctx.textAlign = "start";
+      }
+      for (const w of want) if (w.rank < 1e9) place(w);
+      ctx.globalAlpha = 1;
+
+      function hits(box) {
+        return placed.some((b) => b.x0 < box.x1 && box.x0 < b.x1 && b.y0 < box.y1 && box.y0 < b.y1);
+      }
+      function place({ n, s, special }) {
         const text = n.type === "file" ? n.unit.path.split("/").pop() : M.unitLabel(n.unit);
         const size = special ? 12 : n.type === "file" ? 10 : 11;
         ctx.font = `${n.type === "file" ? "" : "500 "}${size}px ${font}`;
         const tw = ctx.measureText(text).width;
         const x = s.x + n.r * view.k + 5;
         let y = s.y;
-        const hits = (box) => placed.some((b) => b.x0 < box.x1 && box.x0 < b.x1 && b.y0 < box.y1 && box.y0 < b.y1);
         let box = { x0: x - 2, y0: y - 7, x1: x + tw + 2, y1: y + 7 };
         // Names that must show move aside instead of hiding.
         for (let k = 1; special && hits(box) && k < 8; k++) {
           y = s.y + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 14;
           box = { x0: x - 2, y0: y - 7, x1: x + tw + 2, y1: y + 7 };
         }
-        if (!special && hits(box)) continue;
+        if (!special && hits(box)) return;
         placed.push(box);
         ctx.globalAlpha = special ? 1 : n.type === "file" ? 0.55 : 0.8;
         ctx.fillStyle = special ? c.fg : n.type === "file" ? c.muted : c.fg;
         ctx.fillText(text, x, y);
       }
-      ctx.globalAlpha = 1;
     }
 
     // ---- fitting, hit testing, input -----------------------------------------
@@ -540,10 +599,16 @@
         return;
       }
       st.touched = !!only;
+      glide(target);
+    }
+
+    function glide(target) {
       const from = { ...view };
       const start = performance.now();
       const step = (now) => {
-        const p = Math.min(1, (now - start) / 450);
+        // A frame's timestamp can be earlier than start: below 0, the easing
+        // overshoots backwards and the zoom can turn negative.
+        const p = Math.max(0, Math.min(1, (now - start) / 450));
         const e = 1 - Math.pow(1 - p, 3);
         view.k = from.k + (target.k - from.k) * e;
         view.x = from.x + (target.x - from.x) * e;
@@ -554,10 +619,23 @@
       requestAnimationFrame(step);
     }
 
-    // frameUnits flies the view to some units.
+    // frameUnits flies the view to some units; restoreView goes back to
+    // where the user was before, so leaving a comparison does not lose
+    // their place on the map.
     function frameUnits(units) {
       const nodes = units.map((u) => st.byUnit.get(u)).filter(Boolean);
-      if (nodes.length) fit(true, false, nodes);
+      if (!nodes.length) return;
+      if (!st.saved) st.saved = { view: { ...view }, touched: st.touched };
+      fit(true, false, nodes);
+    }
+
+    function restoreView() {
+      if (!st.saved) return;
+      const { view: v, touched } = st.saved;
+      st.saved = null;
+      st.touched = touched;
+      if (touched) glide(v);
+      else fit(true);
     }
 
     function at(ev) {
@@ -644,6 +722,11 @@
       kick();
     }
 
+    function setMarks(marks) {
+      st.marks = marks || new Map();
+      kick();
+    }
+
     function select(unitIndex) {
       st.selected = unitIndex === null || unitIndex === undefined ? null : st.byUnit.get(unitIndex) || null;
       kick();
@@ -659,7 +742,7 @@
       kick();
     }
 
-    return { setModel, setPlace, setOverlay, select, reveal, frame: frameUnits, fit: () => fit(true), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
+    return { setModel, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: () => ((st.saved = null), fit(true)), resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
   }
 
   // sigil draws a site's make-up: one spoke per column, solid when the

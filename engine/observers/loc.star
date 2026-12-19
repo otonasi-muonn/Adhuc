@@ -37,7 +37,7 @@ def observe():
     langs = sorted(by_language.items(), key = lambda x: -x[1])
     return [
         {"kind": "metric", "label": "合計", "value": total, "unit": "行"},
-        {"kind": "metric", "label": "ファイル数", "value": len(by_file), "unit": "files"},
+        {"kind": "metric", "label": "ファイル数", "value": len(by_file), "unit": "ファイル"},
         {"kind": "items", "label": "ファイルごとの行数", "unit": "行", "items": by_file},
         {"kind": "items", "label": "言語ごとの行数", "unit": "行", "items": [{"label": l, "value": n} for l, n in langs]},
     ]

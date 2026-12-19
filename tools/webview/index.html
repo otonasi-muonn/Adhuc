@@ -8,7 +8,9 @@
     python -m http.server 8765        (from the repository root; any static server works)
     open http://127.0.0.1:8765/tools/webview/?report=report.json
 
-  ?light=1 uses light theme colours; ?views=<JSON array> fakes saved views.
+  ?light=1 uses light theme colours; ?views=<JSON array> fakes saved views;
+  ?guide=1 opens the map's key as on a first visit; ?baseline=<snapshot.json>
+  is what the user "last looked at" (see tools/webview/snapshot.js).
   Messages the webview sends are logged to the console ("[post] ...").
   Theme colours below are approximations of VS Code's default themes.
 -->
@@ -55,8 +57,10 @@ body.vscode-light {
           .then((r) => r.json())
           .then((report) => {
             const views = JSON.parse(params.get("views") || "[]");
-            window.postMessage({ type: "state", running: false, generation: 1, report, project: { permission: "allowed", trusted: true }, views }, "*");
+            window.postMessage({ type: "state", running: false, generation: 1, report, project: { permission: "allowed", trusted: true }, views, guide: !!params.get("guide") }, "*");
           });
+        const base = params.get("baseline");
+        (base ? fetch(base).then((r) => r.json()) : Promise.resolve(null)).then((baseline) => window.postMessage({ type: "baseline", baseline }, "*"));
       }
     },
   });

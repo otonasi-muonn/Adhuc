@@ -51,8 +51,8 @@ def observe():
             deps += from_requirements(path)
     direct = [d for d in deps if d["kind"] != "間接"]
     return [
-        {"kind": "metric", "label": "直接依存", "value": len(direct), "unit": "packages"},
-        {"kind": "metric", "label": "間接依存 (go.mod)", "value": len(deps) - len(direct), "unit": "packages"},
+        {"kind": "metric", "label": "直接依存", "value": len(direct), "unit": "個"},
+        {"kind": "metric", "label": "間接依存 (go.mod)", "value": len(deps) - len(direct), "unit": "個"},
         {"kind": "items", "label": "宣言された依存", "items": [
             {"label": "%s %s（%s）" % (d["name"], d["version"], d["kind"]), "key": d["name"], "path": d["path"], "line": d["line"]}
             for d in deps

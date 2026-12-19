@@ -121,6 +121,6 @@ def observe():
     for it in items:
         names[it["key"]] = True
     return [
-        {"kind": "metric", "label": "外部パッケージ", "value": len(names), "unit": "packages"},
+        {"kind": "metric", "label": "外部パッケージ", "value": len(names), "unit": "個"},
         {"kind": "items", "label": "import している場所", "items": items},
     ]

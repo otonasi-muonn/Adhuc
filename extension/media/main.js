@@ -1,5 +1,6 @@
-// The Adhuc home: the star map in the middle, what was noticed (or what is
-// selected) at the side, and a shelf of observers and saved views below.
+// The Adhuc home: the star map in the middle, an overview (what changed since
+// the user last looked, what stands out) or the details of what they picked at
+// the side, and a shelf of saved views and observers below.
 // Nothing here knows individual observers: they are read through the shapes
 // of the observation standard (metric / items / table) and through the
 // places and keys their items share (model.js). Observer output is
@@ -11,7 +12,7 @@
   const saved = vscode.getState() || {};
 
   const ui = {
-    panel: saved.panel || "home", // home | lens | compare | unit | pair | project
+    panel: saved.panel || "home", // home | changes | lens | compare | unit | pair | match | project
     lens: saved.lens || null, // observer id
     pivot: saved.pivot || null, // feature id being compared
     column: saved.column || null, // feature id the comparison is read by
@@ -19,12 +20,17 @@
     pair: saved.pair || null, // [unit id, unit id]
     match: saved.match || null, // id of a name match
     place: saved.place === undefined ? 0.5 : saved.place,
+    legend: saved.legend, // the map's key is open (undefined: open until first closed)
     all: false,
     expanded: new Set(),
   };
+  // Where the user came from, for "back", and where each screen was scrolled
+  // to: picking something never throws away the place they were reading.
+  let stack = Array.isArray(saved.stack) ? saved.stack : [];
+  const scrolls = new Map();
+  let shelfScroll = 0;
+
   let state = null;
-  let previous = null; // the report before the current one, for changes
-  let seenIds = null;
   let lastGeneration = 0;
   let model = null;
   let found = []; // discoveries
@@ -32,8 +38,41 @@
   let map = null;
   let mapHost = null;
   let tip = null;
+  let legendEl = null;
+  let captionEl = null;
 
-  const persist = () => vscode.setState({ panel: ui.panel, lens: ui.lens, pivot: ui.pivot, column: ui.column, unit: ui.unit, pair: ui.pair, match: ui.match, place: ui.place });
+  // What the user last looked at (from the extension) and what changed since.
+  let baseline; // undefined until the extension says; null when nothing was seen yet
+  let snap = null;
+  let diff = null;
+  let shownAt = 0;
+  let seenGeneration = -1;
+  let lastTouch = 0;
+  const VISIT_GAP_MS = 10 * 60 * 1000; // a pause this long starts a new visit
+  const DWELL_MS = 1500; // a report counts as seen once shown this long and touched
+
+  const persist = () => vscode.setState({ panel: ui.panel, lens: ui.lens, pivot: ui.pivot, column: ui.column, unit: ui.unit, pair: ui.pair, match: ui.match, place: ui.place, legend: ui.legend, stack });
+
+  // ---- words -------------------------------------------------------------------
+  // The user-facing language in one place (reviewed as a whole).
+
+  const SOURCE = { builtin: "組み込み", user: "自分用", project: "このプロジェクト" };
+  const FAMILY = { call: "呼び出し", assign: "代入", kind: "構文", observer: "観測" };
+  const KIND = { function: "関数", arrow: "アロー関数", method: "メソッド", getter: "ゲッター", setter: "セッター", constructor: "コンストラクター", file: "ファイル" };
+  const SEVERITY = { info: "参考", warning: "注意", error: "要確認" };
+  const STATUS = { error: "エラー", skipped: "対象外", held: "一時停止", pending: "未許可" };
+  const STATUS_TO = {
+    error: (t) => `${t}：エラーになりました`,
+    held: (t) => `${t}：上限を超えたため一時停止しました`,
+    skipped: (t) => `${t}：対象外になりました`,
+    pending: (t) => `${t}：未許可になりました`,
+    ok: (t) => `${t}：結果が出るようになりました`,
+  };
+  const PLACE_CAPTION = [
+    [0.35, "同じフォルダー・ファイルの関数が近くに集まっています"],
+    [0.65, "書かれた場所と書き方の似かたを合わせて並べています"],
+    [1.01, "書き方の似た関数が、フォルダーを越えて近づいています（線で結んだ組）"],
+  ];
 
   // ---- small helpers -------------------------------------------------------
 
@@ -52,33 +91,91 @@
     return el;
   }
   const fmt = (v) => (typeof v === "number" ? v.toLocaleString(undefined, { maximumFractionDigits: 2 }) : String(v));
+  const signed = (d) => (d > 0 ? "+" : "") + fmt(d);
   const openFile = (path, line) => vscode.postMessage({ type: "openFile", path, line });
-  const SOURCE = { builtin: "組み込み", user: "ユーザー", project: "プロジェクト" };
-  const FAMILY = { call: "呼び出し", assign: "代入", kind: "構文", observer: "観測" };
-  const KIND = { function: "関数", arrow: "アロー関数", method: "メソッド", getter: "ゲッター", setter: "セッター", constructor: "コンストラクター", file: "ファイル" };
   const where = (path, line) => `${path.split("/").pop()}${line ? ":" + line : ""}`;
   const unitOf = (id) => (model && id ? model.unitById.get(id) : null);
+  const code = (text) => h("code", { class: "code" }, text);
+  const short = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  // A unit id that is gone: its name is the last part of "path::a/b".
+  const nameOfId = (id) => {
+    const [path, chain] = id.split("::");
+    const last = (chain || "").split("/").pop().replace(/#\d+$/, "");
+    return { path, name: last && !last.startsWith("λ") ? last : "無名関数" };
+  };
 
-  function go(panel, patch) {
-    const place = () => [ui.panel, ui.pivot, ui.match, (ui.pair || []).join()].join("|");
-    const before = place();
+  function since(t) {
+    if (!t) return "";
+    const d = new Date(t), now = new Date();
+    const hm = d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const days = Math.round((day(now) - day(d)) / 86400000);
+    if (days === 0) return `今日 ${hm}`;
+    if (days === 1) return `昨日 ${hm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  // ---- navigation ------------------------------------------------------------
+
+  const here = () => ({ panel: ui.panel, lens: ui.lens, pivot: ui.pivot, column: ui.column, unit: ui.unit, pair: ui.pair, match: ui.match });
+  const keyOf = (p) => [p.panel, p.lens, p.pivot, p.unit, (p.pair || []).join(), p.match].join("|");
+  const FRAMED = new Set(["compare", "pair", "match", "changes"]);
+
+  // go opens a screen. "push" remembers where the user was (back returns
+  // there), "root" starts over from the shelf or the overview.
+  function go(panel, patch, how) {
+    how = how || "push";
+    const before = here();
+    const next = Object.assign({}, before, patch || {}, { panel });
+    if (panel === "home" || how === "root") stack = [];
+    else if (how === "push" && keyOf(next) !== keyOf(before)) stack = [...stack, before].slice(-30);
+    const ovBefore = overlayFor();
     Object.assign(ui, patch || {}, { panel });
     persist();
     render();
-    // Opening a comparison, a pair, or a name match flies the map to its places.
-    if (map && before !== place()) {
-      const ov = overlayFor();
-      if (ov && (ov.kind === "compare" || ov.kind === "pair" || ov.kind === "match") && ov.units.size) map.frame([...ov.units.keys()]);
-      else if (panel === "home") map.fit();
+    if (!map) return;
+    const ov = overlayFor();
+    const framed = ov && FRAMED.has(ov.kind) && ov.units.size;
+    // Opening a comparison, a pair, a name match or the changes flies the map
+    // to their places; leaving them brings back the view the user had.
+    if (framed && keyOf(next) !== keyOf(before)) map.frame([...ov.units.keys()]);
+    else if (!framed && ovBefore && FRAMED.has(ovBefore.kind)) map.restoreView();
+  }
+
+  function back() {
+    const prev = stack[stack.length - 1];
+    stack = stack.slice(0, -1);
+    if (!prev) go("home", null, "root");
+    else go(prev.panel, prev, "back");
+  }
+
+  function titleOf(p) {
+    if (p.panel === "lens") {
+      const ob = state && state.report && state.report.observers.find((o) => o.id === p.lens);
+      return ob ? ob.title : "観測";
     }
+    if (p.panel === "compare") {
+      const f = model && model.features.get(p.pivot);
+      return f ? M.featureLabel(f) : "比べる";
+    }
+    if (p.panel === "unit") {
+      const u = unitOf(p.unit);
+      return u ? M.unitLabel(u) : "関数";
+    }
+    return { home: "概要", changes: "前回からの変化", pair: "似た関数", match: "片方にしかない名前", project: "このプロジェクトの観測" }[p.panel] || "概要";
+  }
+
+  function backButton() {
+    const prev = stack[stack.length - 1];
+    return h("button", { class: "link back", onclick: back }, `← ${short(prev ? titleOf(prev) : "概要", 16)}に戻る`);
   }
 
   // ---- lenses: one observer seen through its shapes ---------------------------
 
   function headline(ob) {
-    if (ob.held) return { text: "停止中" };
-    if (ob.status === "error") return { text: "エラー" };
-    if (ob.status === "skipped") return { text: "対象外" };
+    if (ob.held) return { text: STATUS.held };
+    if (ob.status === "error") return { text: STATUS.error };
+    if (ob.status === "skipped") return { text: STATUS.skipped };
     const m = ob.observations.find((o) => o.kind === "metric");
     if (m) return { value: m.value, unit: m.unit, label: m.label };
     const l = ob.observations.find((o) => o.kind === "items" || o.kind === "table");
@@ -86,19 +183,15 @@
     return { text: "—" };
   }
 
-  function prevOf(id) {
-    return previous && previous.observers.find((o) => o.id === id);
+  // The change of an observer's headline since the user last looked.
+  function headlineChange(ob) {
+    const c = diff && diff.observers.find((o) => o.id === ob.id && o.kind === "value");
+    if (!c) return null;
+    if (c.metric) return c.metric.to - c.metric.from;
+    const hl = headline(ob);
+    const l = c.lists.find((x) => x.label === (hl.label || "0")) || c.lists[0];
+    return l && l.to !== l.from ? l.to - l.from : null;
   }
-
-  function change(ob) {
-    const p = prevOf(ob.id);
-    if (!p) return null;
-    const a = headline(p), b = headline(ob);
-    if (typeof a.value === "number" && typeof b.value === "number" && a.label === b.label && a.value !== b.value) return b.value - a.value;
-    return null;
-  }
-
-  const located = (ob) => ob.status === "ok" && ob.observations.some((o) => o.kind === "items" && o.items.some((it) => it.path));
 
   // ---- overlays on the map ------------------------------------------------------
 
@@ -139,8 +232,7 @@
     if (ui.panel === "unit" && unitOf(ui.unit)) {
       const u = unitOf(ui.unit);
       const units = new Map([[u.index, { w: 1 }]]);
-      const near = mapNeighbours(u);
-      for (const { unit, s } of near) units.set(unit, { w: s });
+      for (const { unit, s } of mapNeighbours(u)) units.set(unit, { w: s });
       return { kind: "unit", units };
     }
     if (ui.panel === "match" && ui.match) {
@@ -151,8 +243,7 @@
         for (const x of r.in)
           for (const e of x || []) {
             if (!e.item.path || !model.files.has(e.item.path)) continue;
-            const place = M.locate(model, e.item.path, e.item.line);
-            units.set(place.unit, { w: 0.8, odd: true });
+            units.set(M.locate(model, e.item.path, e.item.line).unit, { w: 0.8, odd: true });
           }
       return { kind: "match", units };
     }
@@ -161,7 +252,25 @@
       if (!a || !b) return null;
       return { kind: "pair", units: new Map([[a.index, { w: 1 }], [b.index, { w: 1 }]]) };
     }
+    if (ui.panel === "changes" && diff && diff.functions) {
+      const units = new Map();
+      for (const f of [...diff.functions.added, ...diff.functions.changed]) {
+        const u = unitOf(f.id);
+        if (u) units.set(u.index, { w: 0.8, odd: true });
+      }
+      return { kind: "changes", units };
+    }
     return null;
+  }
+
+  // Stars that changed since the user last looked carry a quiet ring on the
+  // overview: new ones a full ring, changed ones a dashed one.
+  function marksFor() {
+    const marks = new Map();
+    if (!diff || !diff.functions || (ui.panel !== "home" && ui.panel !== "changes")) return marks;
+    for (const f of diff.functions.added) if (unitOf(f.id)) marks.set(unitOf(f.id).index, "new");
+    for (const f of diff.functions.changed) if (unitOf(f.id)) marks.set(unitOf(f.id).index, "changed");
+    return marks;
   }
 
   // A site is "odd" for the column the comparison is read by: the feature is
@@ -190,60 +299,181 @@
   }
   const comparison = () => compareOf(ui.pivot, ui.all);
 
-  // ---- the side: what was noticed ------------------------------------------------
+  // ---- the overview ------------------------------------------------------------
 
   function homeView(report) {
-    const syn = report.syntax;
-    const fns = model ? model.units.filter((u) => u.kind !== "file").length : 0;
-    const stats = [];
-    if (syn && syn.status === "ok") {
-      stats.push(h("div", { class: "metric" }, h("div", { class: "metric-label" }, "関数"), h("div", { class: "metric-value" }, fmt(fns))));
-      stats.push(h("div", { class: "metric" }, h("div", { class: "metric-label" }, "文"), h("div", { class: "metric-value" }, fmt(syn.statements))));
-      stats.push(h("div", { class: "metric" }, h("div", { class: "metric-label" }, "観測した特徴"), h("div", { class: "metric-value" }, fmt(model.features.size))));
-    }
     const rules = found.filter((d) => d.type === "rule");
     const similar = found.filter((d) => d.type === "similar");
     const named = found.filter((d) => d.type === "match");
+    const noStructure = !model || !model.stmts.length;
     return h(
       "article",
       { class: "details" },
-      h("header", {}, h("h2", {}, "気付き")),
-      h("p", { class: "desc" }, "観測した特徴が、どこで、何と一緒に現れるかを数えています。違いや外れ値が問題だとは限りません。気になったら、開いて確かめてください。"),
-      stats.length ? h("div", { class: "metrics" }, stats) : null,
-      coverage(report),
-      named.length ? h("h3", { class: "sub" }, "名前が揃っていないもの") : null,
-      named.length ? h("ul", { class: "finds" }, named.map(matchCard)) : null,
-      rules.length ? h("h3", { class: "sub" }, "いつもと違う場所") : null,
+      h("header", {}, h("h2", {}, "概要")),
+      changesSummary(),
+      h("h3", { class: "section" }, "気になるところ"),
+      h("p", { class: "desc" }, "コードから数えた事実です。違いが問題とは限りません。気になったら開いて確かめてください。"),
+      rules.length ? h("h4", { class: "sub" }, "一部だけ違う書き方") : null,
       rules.length ? h("ul", { class: "finds" }, rules.map(ruleCard)) : null,
-      similar.length ? h("h3", { class: "sub" }, "作りの似た関数") : null,
+      similar.length ? h("h4", { class: "sub" }, "書き方が似ている関数") : null,
       similar.length ? h("ul", { class: "finds" }, similar.map(similarCard)) : null,
+      named.length ? h("h4", { class: "sub" }, "片方にしかない名前") : null,
+      named.length ? h("ul", { class: "finds" }, named.map(matchCard)) : null,
       counting ? h("p", { class: "empty" }, "数えています…") : null,
-      !counting && !found.length && model && model.stmts.length ? h("p", { class: "empty" }, "目立った規則や似た関数は見つかりませんでした（観測を足すと、見えるものが増えます）。") : null,
-      !model || !model.stmts.length ? h("p", { class: "empty" }, "TypeScript / JavaScript のファイルがないため、関数より細かい構造は読んでいません。観測の結果はファイル単位で地図に表示されます。") : null,
+      !counting && !found.length && !noStructure ? h("p", { class: "empty" }, "目立った違いや似た関数は見つかりませんでした。") : null,
+      noStructure ? h("p", { class: "empty" }, "TypeScript / JavaScript のファイルがないため、関数単位では見ていません。観測の結果はファイル単位で星図に表示されます。") : null,
+      h("p", { class: "invite" }, "見たいことが見当たらないときは、観測を足せます。", h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "newObserver" }) }, "観測を足す")),
+      scale(report),
     );
   }
 
-  function coverage(report) {
+  function scale(report) {
     const syn = report.syntax;
-    if (!syn) return null;
-    if (syn.status !== "ok") return h("p", { class: "note" }, `構造を読めませんでした：${syn.error || ""}（観測の結果はファイル単位で表示しています）`);
-    const parts = [`構造を読んだファイル ${syn.files.length.toLocaleString()}`];
-    if (syn.skipped && syn.skipped.length) parts.push(`読まなかったファイル ${syn.skipped.length}`);
-    const errors = syn.files.filter((f) => f.errors).length;
-    if (errors) parts.push(`構文エラーを含むファイル ${errors}`);
-    if (model && model.unplaced) parts.push(`構造に置けなかった項目 ${model.unplaced}`);
+    const fns = model ? model.units.filter((u) => u.kind !== "file").length : 0;
+    const parts = [`${fmt(report.fileCount)} ファイル`];
+    if (syn && syn.status === "ok") parts.push(`関数 ${fmt(fns)} 個`, `文 ${fmt(syn.statements)} 個`);
+    const notes = [];
+    if (syn && syn.status !== "ok") notes.push(`構文を読めませんでした：${syn.error || ""}（観測の結果はファイル単位で表示しています）`);
+    if (syn && syn.skipped && syn.skipped.length) notes.push(`構造を読まなかったファイル ${syn.skipped.length} 個`);
+    const errors = syn && syn.status === "ok" ? syn.files.filter((f) => f.errors).length : 0;
+    if (errors) notes.push(`構文エラーのあるファイル ${errors} 個`);
     const stats = map ? map.stats() : null;
-    if (stats && stats.hidden) parts.push(`小さい関数 ${stats.hidden.toLocaleString()} 個は地図で省略`);
-    const title = (syn.skipped || []).slice(0, 30).map((s) => `${s.path}: ${s.reason}`).join("\n");
-    return h("p", { class: "facts", title: title || null }, parts.join(" · ") + `（${syn.durationMs} ms${syn.cached ? `、うち ${syn.cached} ファイルは前回のまま` : ""}）`);
+    if (stats && stats.hidden) notes.push(`小さい関数 ${fmt(stats.hidden)} 個は星図で省略`);
+    const title = [scopeText(report), ...(syn && syn.skipped ? syn.skipped.slice(0, 30).map((s) => `${s.path}: ${s.reason}`) : [])].join("\n");
+    return h("p", { class: "facts", title }, `対象：${parts.join(" · ")}`, notes.length ? h("br") : null, notes.join(" · "));
   }
 
-  function chip(f, opts) {
+  // ---- what changed since the user last looked ------------------------------------
+
+  // The overview shows a few lines; the full list is a screen of its own.
+  function changeLines(limit) {
+    const lines = [];
+    if (!diff) return lines;
+    const fx = diff.functions;
+    if (fx && (fx.added.length || fx.removed.length || fx.changed.length)) {
+      const parts = [fx.added.length ? `追加 ${fx.added.length}` : "", fx.changed.length ? `変更 ${fx.changed.length}` : "", fx.removed.length ? `削除 ${fx.removed.length}` : ""].filter(Boolean);
+      lines.push({ text: `関数：${parts.join(" · ")}`, go: () => go("changes") });
+    }
+    const fl = diff.files;
+    if (fl && (fl.added.length || fl.removed.length)) lines.push({ text: `ファイル：${[fl.added.length ? `追加 ${fl.added.length}` : "", fl.removed.length ? `削除 ${fl.removed.length}` : ""].filter(Boolean).join(" · ")}`, go: () => go("changes") });
+    for (const o of diff.observers) lines.push({ text: observerChange(o), go: () => (state.report.observers.some((x) => x.id === o.id) ? go("lens", { lens: o.id }) : go("changes")) });
+    for (const v of diff.views) lines.push({ text: viewChange(v), go: () => go("compare", { pivot: v.compare, column: null }) });
+    if (diff.finds.length) lines.push({ text: `新しく見つかった気になるところ：${diff.finds.length} 件`, go: null });
+    return limit ? lines.slice(0, limit) : lines;
+  }
+
+  function observerChange(o) {
+    if (o.kind === "new") return `観測が加わりました：${o.title}`;
+    if (o.kind === "gone") return `観測がなくなりました：${o.title}`;
+    if (o.kind === "method") return `${o.title}：観測の方法が変わったため、前回とは比べていません`;
+    if (o.kind === "status") return (STATUS_TO[o.to] || ((t) => `${t}：${o.to}`))(o.title);
+    if (o.metric) return `${o.title}：${fmt(o.metric.from)} → ${fmt(o.metric.to)}${o.metric.unit ? " " + o.metric.unit : ""}（${signed(o.metric.to - o.metric.from)}）`;
+    const l = o.lists[0];
+    const label = l.label && l.label !== o.title && !/^\d+$/.test(l.label) ? `（${l.label}）` : "";
+    if (l.from !== l.to) return `${o.title}${label}：${fmt(l.from)} → ${fmt(l.to)} 件`;
+    return `${o.title}${label}：${fmt(l.to)} 件のまま、${l.added ? l.added.length : 0} 件が入れ替わりました`;
+  }
+
+  function viewChange(v) {
+    const title = viewTitle(v.compare);
+    if (v.to.n === 0) return `見方「${title}」：${fmt(v.from.n)} → 0 か所（コードに見当たりません）`;
+    if (v.from.n === v.to.n) return `見方「${title}」：${fmt(v.to.n)} か所のまま、形が ${v.from.groups} → ${v.to.groups} 通りに`;
+    return `見方「${title}」：${fmt(v.from.n)} → ${fmt(v.to.n)} か所${v.from.groups !== v.to.groups ? `（形 ${v.from.groups} → ${v.to.groups} 通り）` : ""}`;
+  }
+
+  const viewTitle = (compare) => {
+    const v = (state.views || []).find((x) => x.compare === compare);
+    return v ? v.title : compare;
+  };
+
+  function structureNote() {
+    if (!diff || diff.first) return null;
+    if (diff.structure === "unavailable") return h("p", { class: "note" }, "今回または前回、構文を読めなかったため、関数と見方の変化は比べていません。");
+    if (diff.structure === "method") return h("p", { class: "note" }, "Adhuc の更新でコードの読み方が変わったため、関数と見方の変化は前回と比べていません。");
+    return null;
+  }
+
+  function changesSummary() {
+    const head = (extra) => h("h3", { class: "section" }, "前回から", extra);
+    if (baseline === undefined || !snap) return null;
+    if (!diff || diff.first) return h("section", { class: "changes" }, head(), h("p", { class: "empty" }, "次に開いたとき、前回からの変化がここにまとまります。"));
+    const lines = changeLines();
+    const sinceText = h("span", { class: "meta" }, ` ${since(diff.since)} との比較`);
+    if (!lines.length) return h("section", { class: "changes" }, head(sinceText), structureNote(), h("p", { class: "empty" }, "前回確認したときから、変化はありません。"));
+    const shown = lines.slice(0, 5);
     return h(
-      "button",
-      { class: `chip ${f.family}${opts && opts.on ? " on" : ""}`, title: `${FAMILY[f.family]}：${M.featureLabel(f)}（${f.sites.length} か所）— クリックで出現箇所を比べる`, onclick: (ev) => (ev.stopPropagation(), go("compare", { pivot: f.id, column: (opts && opts.column) || null })) },
-      M.featureLabel(f),
+      "section",
+      { class: "changes" },
+      head(sinceText),
+      structureNote(),
+      h("ul", { class: "change-list" }, shown.map((l) => h("li", {}, l.go ? h("button", { class: "link", onclick: l.go }, l.text) : l.text))),
+      h(
+        "div",
+        { class: "actions" },
+        h("button", { class: "secondary", onclick: () => go("changes") }, "内訳を見る"),
+        h("button", { class: "secondary", title: "今の状態を基準にして、次からの変化だけを比べます", onclick: markSeen }, "確認済みにする"),
+      ),
     );
+  }
+
+  function changesView() {
+    if (!diff || diff.first) return h("article", { class: "details" }, backButton(), h("header", {}, h("h2", {}, "前回からの変化")), h("p", { class: "empty" }, "まだ比べる記録がありません。次に開いたとき、ここに変化がまとまります。"));
+    const fx = diff.functions;
+    const unitLink = (id, extra) => {
+      const u = unitOf(id);
+      return h("li", { class: "item" }, h("div", { class: "item-main" }, u ? h("button", { class: "link item-label", onclick: () => go("unit", { unit: id }) }, M.unitLabel(u)) : h("span", { class: "item-label" }, nameOfId(id).name), h("span", { class: "item-where" }, (u ? where(u.path, u.line) : nameOfId(id).path) + (extra ? " · " + extra : ""))));
+    };
+    const section = (title, list, row) => (list && list.length ? [h("h4", { class: "sub" }, `${title}（${list.length}）`), h("ul", { class: "items" }, list.slice(0, 200).map(row))] : null);
+    const items = [];
+    for (const o of diff.observers) {
+      const ob = state.report.observers.find((x) => x.id === o.id);
+      const added = [];
+      if (o.kind === "value" && ob)
+        for (const l of o.lists) {
+          if (!l.added || !l.added.length) continue;
+          const ids = new Set(l.added);
+          const list = ob.observations.find((x, i) => x.kind === "items" && (x.label || String(i)) === l.label);
+          if (list) for (const it of list.items) if (ids.has(M.itemId(it))) added.push(it);
+        }
+      items.push(
+        h(
+          "li",
+          { class: "change-observer" },
+          h("button", { class: "link", onclick: () => (ob ? go("lens", { lens: o.id }) : null) }, observerChange(o)),
+          added.length ? h("ul", { class: "items" }, added.slice(0, 8).map((it) => h("li", { class: "item" }, h("div", { class: "item-main" }, it.path ? h("button", { class: "link item-label", onclick: () => openFile(it.path, it.line) }, "新しく：" + it.label) : h("span", { class: "item-label" }, "新しく：" + it.label), it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}`) : null)))) : null,
+        ),
+      );
+    }
+    return h(
+      "article",
+      { class: "details" },
+      backButton(),
+      h("header", {}, h("h2", {}, "前回からの変化"), h("span", { class: "meta" }, `${since(diff.since)} との比較`)),
+      h("p", { class: "desc" }, "前回 Adhuc を確認したときと、今のコードを比べています。星図では、追加された関数を実線、変わった関数を点線の輪で示しています。"),
+      structureNote(),
+      fx ? section("追加された関数", fx.added, (f) => unitLink(f.id, `${f.to} 文`)) : null,
+      fx ? section("変わった関数", fx.changed, (f) => unitLink(f.id, f.from === f.to ? "書き方が変化" : `${f.from} → ${f.to} 文`)) : null,
+      fx ? section("なくなった関数", fx.removed, (f) => unitLink(f.id, `${f.from} 文`)) : null,
+      diff.files ? section("追加されたファイル", diff.files.added, (p) => h("li", { class: "item" }, h("button", { class: "link item-label", onclick: () => openFile(p) }, p))) : null,
+      diff.files ? section("なくなったファイル", diff.files.removed, (p) => h("li", { class: "item" }, h("span", { class: "item-label" }, p))) : null,
+      items.length ? [h("h4", { class: "sub" }, "観測"), h("ul", { class: "finds plain" }, items)] : null,
+      diff.views.length ? [h("h4", { class: "sub" }, "保存した見方"), h("ul", { class: "change-list" }, diff.views.map((v) => h("li", {}, h("button", { class: "link", onclick: () => go("compare", { pivot: v.compare, column: null }) }, viewChange(v)))))] : null,
+      diff.finds.length ? h("p", { class: "note" }, `新しく見つかった気になるところ ${diff.finds.length} 件には、概要で「前回から」の印が付いています。`) : null,
+      !diff.count ? h("p", { class: "empty" }, "前回確認したときから、変化はありません。") : null,
+      diff.count ? h("div", { class: "actions" }, h("button", { title: "今の状態を基準にして、次からの変化だけを比べます", onclick: markSeen }, "確認済みにする")) : null,
+    );
+  }
+
+  function markSeen() {
+    if (snap) vscode.postMessage({ type: "seen", snapshot: Object.assign({}, snap, { at: Date.now() }) });
+    seenGeneration = state.generation;
+    vscode.postMessage({ type: "markSeen" });
+  }
+
+  // ---- what stands out ---------------------------------------------------------------
+
+  function isNew(d) {
+    return !!(diff && diff.finds.length && diff.finds.includes(M.findKey(d)));
   }
 
   function siteLink(st) {
@@ -251,49 +481,43 @@
     return h("button", { class: "link", title: `${st.file}:${st.line}\n${st.text}`, onclick: (ev) => (ev.stopPropagation(), openFile(st.file, st.line)) }, `${where(st.file, st.line)}（${M.unitLabel(u)}）`);
   }
 
+  function sites(list) {
+    return [list.slice(0, 3).map((s, i) => [i ? "、" : "", siteLink(s)]), list.length > 3 ? ` ほか ${list.length - 3} か所` : ""];
+  }
+
+  function card(d, onclick, title, body) {
+    return h("li", { class: "find" + (isNew(d) ? " fresh" : ""), onclick }, h("div", { class: "find-title" }, isNew(d) ? h("span", { class: "badge fresh" }, "前回から") : null, title), h("div", { class: "find-body" }, body));
+  }
+
   function ruleCard(d) {
-    const tail =
-      d.rule === "missing"
-        ? [`${d.n} か所中 ${d.held} か所で続く。続かない：`, d.exceptions.slice(0, 3).map((s, i) => [i ? "、" : "", siteLink(s)]), d.exceptions.length > 3 ? ` ほか ${d.exceptions.length - 3}` : ""]
-        : [`${d.n} か所すべてで続くが、${d.n - d.held} か所は入れ子の中：`, d.exceptions.slice(0, 3).map((s, i) => [i ? "、" : "", siteLink(s)])];
-    return h(
-      "li",
-      { class: "find", onclick: () => go("compare", { pivot: d.pivot.id, column: d.with.id }) },
-      h("div", { class: "find-title" }, chip(d.pivot, { column: d.with.id }), h("span", { class: "arrow" }, "→"), chip(d.with)),
-      h("div", { class: "find-body" }, tail),
-    );
+    const p = code(M.featureLabel(d.pivot)), w = code(M.featureLabel(d.with));
+    return d.rule === "missing"
+      ? card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " のある所には、たいてい ", w, " もあります"], [`${d.n} か所中 ${d.held} か所。ない場所：`, sites(d.exceptions)])
+      : card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " のそばの ", w, " は、たいてい if や for の外にあります"], [`${d.n} か所すべてにありますが、${d.exceptions.length} か所は if や for の中：`, sites(d.exceptions)]);
   }
 
   function similarCard(d) {
     const name = (u) => h("button", { class: "link strong", onclick: (ev) => (ev.stopPropagation(), go("unit", { unit: u.id })) }, M.unitLabel(u));
-    return h(
-      "li",
-      { class: "find", onclick: () => go("pair", { pair: [d.a.id, d.b.id] }) },
-      h("div", { class: "find-title" }, name(d.a), h("span", { class: "arrow" }, "≈"), name(d.b), h("span", { class: "meta" }, ` 共通 ${Math.round(d.s * 100)}%`)),
-      h("div", { class: "find-body" }, `${where(d.a.path, d.a.line)} と ${where(d.b.path, d.b.line)}。共通：`, d.shared.slice(0, 4).map((f) => M.featureLabel(f)).join("、")),
-    );
+    return card(d, () => go("pair", { pair: [d.a.id, d.b.id] }), [name(d.a), " と ", name(d.b), " は、書き方がよく似ています"], `${where(d.a.path, d.a.line)} と ${where(d.b.path, d.b.line)} · 共通度 ${Math.round(d.s * 100)}% · 共通：${d.shared.slice(0, 4).map((f) => M.featureLabel(f)).join("、")}`);
   }
 
   function matchCard(d) {
     const only = d.columns.map((c, i) => ({ c, keys: d.rows.filter((r) => r.in[i] && r.in.some((x) => !x)).map((r) => r.key) }));
-    return h(
-      "li",
-      { class: "find", onclick: () => go("match", { match: d.id }) },
-      h("div", { class: "find-title" }, d.columns.map((c, i) => [i ? h("span", { class: "arrow" }, "⇄") : null, h("span", { class: "strong" }, c.title)])),
-      h(
-        "div",
-        { class: "find-body" },
-        `同じ名前 ${d.shared} 個。`,
-        only
-          .filter((o) => o.keys.length && o.keys.length < d.rows.length)
-          .map((o) => [h("br"), `${o.c.title}だけ ${o.keys.length}：`, o.keys.slice(0, 5).join("、"), o.keys.length > 5 ? " ほか" : ""]),
-      ),
+    const title = d.columns.length === 2 ? `「${d.columns[0].title}」と「${d.columns[1].title}」で、片方にしかない名前が ${d.missing.length} 個あります` : `${d.columns.map((c) => `「${c.title}」`).join("")}で、揃っていない名前が ${d.missing.length} 個あります`;
+    return card(
+      d,
+      () => go("match", { match: d.id }),
+      title,
+      [
+        `共通 ${d.shared} 個`,
+        only.filter((o) => o.keys.length && o.keys.length < d.rows.length).map((o) => [h("br"), `${o.c.title}だけ ${o.keys.length} 個：`, o.keys.slice(0, 5).join("、"), o.keys.length > 5 ? " ほか" : ""]),
+      ],
     );
   }
 
   function matchView() {
     const d = model && M.matches(model).find((x) => x.id === ui.match);
-    if (!d) return h("article", { class: "details" }, back(), h("p", { class: "empty" }, "この組み合わせは、いまの観測結果には見当たりません。"));
+    if (!d) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, "この組み合わせは、今の観測結果には見当たりません。"));
     const cell = (x) => {
       if (!x) return h("td", { class: "cell none" }, "—");
       const first = x[0].item;
@@ -309,10 +533,11 @@
     return h(
       "article",
       { class: "details" },
-      back(),
-      h("header", {}, h("h2", {}, "名前の照合"), h("span", { class: "meta" }, `${d.rows.length} 個の名前`)),
-      h("p", { class: "desc" }, "別々の観測が出した項目を、名前（key）で並べています。観測どうしはお互いを知りません。片方にしかない名前は、そう観測されたという事実で、問題とは限りません。"),
-      d.partial ? h("p", { class: "note" }, "上限で打ち切られた観測があるため、一部の名前だけで照合しています。") : null,
+      backButton(),
+      h("header", {}, h("h2", {}, "片方にしかない名前"), h("span", { class: "meta" }, `${d.rows.length} 個の名前`)),
+      h("p", { class: "lead" }, `${d.columns.map((c) => `「${c.title}」`).join("と")}が出した名前を並べました。共通 ${d.shared} 個、片方にしかないもの ${d.missing.length} 個。`),
+      h("p", { class: "desc" }, "それぞれの観測は、お互いを知りません。同じ名前が出ていれば、Adhuc が並べます。片方にしかないことは事実で、問題とは限りません。"),
+      d.partial ? h("p", { class: "note" }, "件数の上限で一部が省かれた観測があるため、一部の名前だけで比べています。") : null,
       h(
         "div",
         { class: "table-wrap" },
@@ -328,14 +553,26 @@
 
   // ---- comparing the places a feature occurs ---------------------------------------
 
+  function compareSummary(c, col) {
+    const p = code(M.featureLabel(c.pivot));
+    const n = c.sites.length;
+    if (col >= 0) {
+      const x = c.columns[col];
+      const w = code(M.featureLabel(x.feature));
+      if (x.any === n && x.direct < n) return [p, ` が現れる ${n} か所すべての周りに `, w, ` がありますが、${n - x.direct} か所は if や for の中です。`];
+      return [p, ` が現れる ${n} か所のうち、${x.any} か所の周りに `, w, ` があります（ない場所 ${n - x.any} か所）。`];
+    }
+    if (c.groups.length <= 1) return [p, ` が現れる ${n} か所は、すべて同じ周りの書き方です。`];
+    return [p, ` が現れる ${n} か所を、周りの書き方で比べています。形は ${c.groups.length} 通りあり、最も多い形は ${c.groups[0].length} か所です。`];
+  }
+
   function compareView() {
     const c = comparison();
-    const saved = (state.views || []).some((v) => v.compare === ui.pivot);
-    if (!c) return h("article", { class: "details" }, back(), h("p", { class: "empty" }, "この特徴は、いまのコードには見当たりません（コードか観測が変わった可能性があります）。"), h("div", { class: "actions" }, saveButton(saved)));
+    const kept = (state.views || []).some((v) => v.compare === ui.pivot);
+    if (!c) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, "これは、いまのコードには見当たりません。コードや観測が変わった可能性があります。"), h("div", { class: "actions" }, saveButton(kept)));
     const n = c.sites.length;
     const col = c.columns.findIndex((x) => x.feature.id === ui.column);
     const cols = c.columns.slice(0, ui.all ? 40 : 12);
-    const pinned = saved;
     const LIMIT = 200; // rows drawn at first; the rest on request
     const head = h(
       "tr",
@@ -345,7 +582,7 @@
       cols.map((x, i) =>
         h(
           "th",
-          { class: "col" + (i === col ? " on" : ""), title: `${M.featureLabel(x.feature)}：${n} か所中 ${x.count} か所の周りにある（クリックでこの特徴で読む）`, onclick: () => go("compare", { column: i === col ? null : x.feature.id }) },
+          { class: "col" + (i === col ? " on" : ""), title: `${M.featureLabel(x.feature)}：${n} か所中 ${x.count} か所の周りにあります（クリックでこれに注目）`, onclick: () => go("compare", { column: i === col ? null : x.feature.id }, "replace") },
           h("span", { class: "col-label" }, M.featureLabel(x.feature)),
           h("span", { class: "col-count" }, `${x.count}/${n}`),
         ),
@@ -356,7 +593,7 @@
     const everything = ui.expanded.has("compare:" + ui.pivot);
     c.groups.forEach((g, gi) => {
       if (!everything && drawn >= LIMIT) return;
-      if (c.groups.length > 1) rows.push(h("tr", { class: "group" }, h("td", { colspan: String(cols.length + 2) }, gi === 0 && g.length > 1 ? `最も多い形 — ${g.length} か所` : `${g.length} か所`)));
+      if (c.groups.length > 1) rows.push(h("tr", { class: "group" }, h("td", { colspan: String(cols.length + 2) }, gi === 0 && g.length > 1 ? `最も多い形（${g.length} か所）` : g.length > 1 ? `同じ形（${g.length} か所）` : "ここだけの形（1 か所）")));
       for (const s of g) {
         if (!everything && drawn++ >= LIMIT) break;
         const odd = oddSite(c, s, col);
@@ -376,25 +613,32 @@
     return h(
       "article",
       { class: "details compare" },
-      back(),
-      h("header", {}, h("h2", {}, M.featureLabel(c.pivot)), h("span", { class: `badge ${c.pivot.family}` }, c.pivot.family === "observer" ? c.pivot.title : FAMILY[c.pivot.family])),
-      h("p", { class: "desc" }, `${n} か所に現れ、周りの作りは ${c.groups.length} 通り。各行は 1 か所で、列はその周り（同じ文と、同じブロックの後に続く文。次の ${M.featureLabel(c.pivot)} まで）にある特徴です。● は直接、○ は if や for などの入れ子の中。`),
-      c.partial ? h("p", { class: "note" }, "この観測の項目は上限で打ち切られているため、一部の場所だけを比べています。") : null,
-      c.unplaced ? h("p", { class: "note" }, `${c.unplaced} 件は行を持たないか、文の外にあるため比べていません。`) : null,
-      n ? h("div", { class: "table-wrap" }, h("table", { class: "matrix" }, h("thead", {}, head), h("tbody", {}, rows))) : h("p", { class: "empty" }, "文の中に現れる場所がありません。"),
-      c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
-      c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる特徴だけにする" : `すべての特徴を表示（${c.columns.length}）`) : null,
-      h("div", { class: "actions" }, saveButton(pinned)),
+      backButton(),
+      h("header", {}, h("h2", {}, M.featureLabel(c.pivot)), h("span", { class: `badge ${c.pivot.family}` }, c.pivot.family === "observer" ? c.pivot.title : FAMILY[c.pivot.family]), h("span", { class: "spacer" }), saveButton(kept)),
+      h("p", { class: "lead" }, compareSummary(c, col)),
+      c.partial ? h("p", { class: "note" }, "この観測は上限で打ち切られているため、一部の場所だけを比べています。") : null,
+      c.unplaced ? h("p", { class: "note" }, `${c.unplaced} 件は行番号がないか文の外にあるため、表に含めていません。`) : null,
+      n
+        ? h(
+            "details",
+            { class: "evidence", open: true },
+            h("summary", {}, `根拠：${n} か所の周り`),
+            h("p", { class: "desc" }, `各行が 1 か所です。列は、その文と、同じ { } の中で後に続く文（次の ${M.featureLabel(c.pivot)} まで）にあるもの。● は直接、○ は if や for の中、· はなし。左の丸い印は周りの形で、同じ印は同じ形、黄色は多数と違う場所です。列の名前をクリックすると、それに注目します。`),
+            h("div", { class: "table-wrap" }, h("table", { class: "matrix" }, h("thead", {}, head), h("tbody", {}, rows))),
+            c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
+            c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる要素だけにする" : `ほかの要素も表示（全 ${c.columns.length} 列）`) : null,
+          )
+        : h("p", { class: "empty" }, "文の中に現れる場所がありません。"),
     );
   }
 
-  function saveButton(pinned) {
+  function saveButton(kept) {
     if (!ui.pivot) return null;
     const f = model && model.features.get(ui.pivot);
-    const kept = (state.views || []).find((v) => v.compare === ui.pivot);
-    return pinned
-      ? h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "保存した見方から外す")
-      : h("button", { onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : kept ? kept.title : ui.pivot }) }, "見方として保存");
+    const v = (state.views || []).find((x) => x.compare === ui.pivot);
+    return kept
+      ? h("button", { class: "secondary", title: "棚から外します（.adhuc/views.json から消します）", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "保存済み（外す）")
+      : h("button", { title: "棚に残し、コードが変わるたびに数え直します（.adhuc/views.json に保存）", onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : v ? v.title : ui.pivot }) }, "見方として保存");
   }
 
   function drawSigil(canvas, cells, odd) {
@@ -410,11 +654,24 @@
     window.AdhucMap.sigil(ctx, 5, 5, 4, cells, col, 0.5, 1);
   }
 
-  function back() {
-    return h("button", { class: "link back", onclick: () => go("home") }, "← 気付き");
+  // ---- one function ----------------------------------------------------------------
+
+  // Why a star is where it is: its file and folder hold it, look-alikes pull it.
+  function reasons(u) {
+    if (u.kind === "file") return [`フォルダー ${u.path.includes("/") ? u.path.slice(0, u.path.lastIndexOf("/")) : "（最上位）"} にあるファイル`];
+    const out = [`${where(u.path)} の関数${u.parent >= 0 ? `（${M.unitLabel(model.units[u.parent])} の中）` : ""}`];
+    const near = mapNeighbours(u);
+    if (near.length) out.push(`書き方の似た関数 ${near.length} 個と線で結ばれています（右の並べ方ほど近づきます）`);
+    else out.push("書き方の似た関数がないため、ファイルの近くに留まります");
+    return out;
   }
 
-  // ---- one function ----------------------------------------------------------------
+  function unitChange(u) {
+    if (!diff || !diff.functions) return null;
+    if (diff.functions.added.some((f) => f.id === u.id)) return "前回から：新しく追加";
+    const c = diff.functions.changed.find((f) => f.id === u.id);
+    return c ? `前回から：${c.from === c.to ? "書き方が変化" : `${c.from} → ${c.to} 文`}` : null;
+  }
 
   function unitView(u) {
     const feats = [...u.feats.keys()].map((id) => model.features.get(id));
@@ -422,34 +679,28 @@
     const own = feats.filter((f) => f.family !== "observer").sort((a, b) => a.sites.length - b.sites.length || (a.id < b.id ? -1 : 1));
     const near = mapNeighbours(u);
     const lines = u.kind === "file" ? null : u.end - u.line + 1;
+    const ch = unitChange(u);
     return h(
       "article",
       { class: "details" },
-      back(),
-      h(
-        "header",
-        {},
-        h("h2", {}, M.unitLabel(u)),
-        h("span", { class: "badge" }, KIND[u.kind] || u.kind),
-        h("span", { class: "spacer" }),
-        h("button", { class: "link", onclick: () => openFile(u.path, u.kind === "file" ? undefined : u.line) }, "コードを開く"),
-      ),
+      backButton(),
+      h("header", {}, h("h2", {}, M.unitLabel(u)), h("span", { class: "badge" }, KIND[u.kind] || u.kind), h("span", { class: "spacer" }), h("button", { class: "secondary", onclick: () => openFile(u.path, u.kind === "file" ? undefined : u.line) }, "コードを開く")),
       h("p", { class: "desc" }, `${u.path}${u.kind === "file" ? "" : `:${u.line}`}`),
+      ch ? h("p", { class: "note fresh" }, ch) : null,
       h(
         "div",
         { class: "metrics" },
         lines ? metricView({ label: "行", value: lines }) : null,
-        metricView({ label: u.kind === "file" ? "トップレベルの文" : "文", value: u.stmts.length }),
+        metricView({ label: u.kind === "file" ? "最上位の文" : "文", value: u.stmts.length }),
         u.stmts.length ? metricView({ label: "入れ子の深さ", value: u.depth }) : null,
         u.stmts.length ? metricView({ label: "分岐・繰り返し", value: u.branches }) : null,
       ),
-      u.kind === "file" && !model.files.get(u.path).syntax ? h("p", { class: "note" }, "このファイルの構造は読んでいません（TypeScript / JavaScript 以外）。観測の結果はファイル単位です。") : null,
-      said.length ? h("h3", { class: "sub" }, "観測が言っていること") : null,
+      u.kind === "file" && !model.files.get(u.path).syntax ? h("p", { class: "note" }, "このファイルは TypeScript / JavaScript ではないため、中の関数までは読んでいません。観測の結果はファイル単位です。") : null,
+      h("h4", { class: "sub" }, "星図でこの位置にある理由"),
+      h("ul", { class: "reasons" }, reasons(u).map((r) => h("li", {}, r))),
+      said.length ? h("h4", { class: "sub" }, "この関数で見つかった観測") : null,
       said.length ? h("ul", { class: "items" }, said.map((f) => saidRow(f, u))) : null,
-      own.length ? h("h3", { class: "sub" }, "書かれていること") : null,
-      own.length ? h("p", { class: "note" }, "珍しいものから。クリックすると、その特徴が現れる場所を並べて比べます。") : null,
-      own.length ? h("div", { class: "chips" }, own.slice(0, 60).map((f) => chip(f))) : null,
-      near.length ? h("h3", { class: "sub" }, "作りの似た関数") : null,
+      near.length ? h("h4", { class: "sub" }, "書き方の似た関数") : null,
       near.length
         ? h(
             "ul",
@@ -460,11 +711,28 @@
                 "li",
                 { class: "item" },
                 h("div", { class: "item-main" }, h("button", { class: "link item-label", onclick: () => go("unit", { unit: v.id }) }, M.unitLabel(v)), h("span", { class: "item-where" }, where(v.path, v.kind === "file" ? 0 : v.line))),
-                h("button", { class: "link", title: "2 つを並べて比べる", onclick: () => go("pair", { pair: [u.id, v.id] }) }, `共通 ${Math.round(s * 100)}%`),
+                h("button", { class: "link", title: "2 つを並べて比べる", onclick: () => go("pair", { pair: [u.id, v.id] }) }, `共通度 ${Math.round(s * 100)}%`),
               );
             }),
           )
         : null,
+      own.length
+        ? h(
+            "details",
+            { class: "evidence" },
+            h("summary", {}, `書かれている呼び出し・代入など（${own.length} 個）`),
+            h("p", { class: "note" }, "珍しいものから並べています。クリックすると、同じ要素が現れる場所を比べられます。"),
+            h("div", { class: "chips" }, own.slice(0, 60).map((f) => chip(f))),
+          )
+        : null,
+    );
+  }
+
+  function chip(f, opts) {
+    return h(
+      "button",
+      { class: `chip ${f.family}${opts && opts.on ? " on" : ""}`, title: `${FAMILY[f.family]}：${M.featureLabel(f)}（${f.sites.length} か所）— クリックで場所を比べる`, onclick: (ev) => (ev.stopPropagation(), go("compare", { pivot: f.id, column: (opts && opts.column) || null })) },
+      M.featureLabel(f),
     );
   }
 
@@ -475,15 +743,15 @@
     return h(
       "li",
       { class: "item" + (first && first.severity ? " " + first.severity : "") },
-      first && first.severity ? h("span", { class: "sev" }, first.severity) : null,
-      h("div", { class: "item-main" }, h("span", { class: "item-label" }, first ? first.label + value : M.featureLabel(f)), h("span", { class: "item-where" }, `${f.title}${f.listLabel ? " · " + f.listLabel : ""}${mine.length > 1 ? ` · ${mine.length} 件` : ""}`)),
+      first && first.severity ? h("span", { class: "sev" }, SEVERITY[first.severity] || first.severity) : null,
+      h("div", { class: "item-main" }, h("span", { class: "item-label" }, first ? first.label + value : M.featureLabel(f)), h("span", { class: "item-where" }, `${f.title}${f.listLabel && f.listLabel !== f.title ? " · " + f.listLabel : ""}${mine.length > 1 ? ` · ${mine.length} 件` : ""}`)),
       chip(f),
     );
   }
 
   function pairView() {
     const a = unitOf(ui.pair[0]), b = unitOf(ui.pair[1]);
-    if (!a || !b) return h("article", { class: "details" }, back(), h("p", { class: "empty" }, "この関数は、いまのコードには見当たりません。"));
+    if (!a || !b) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, "この関数は、今のコードには見当たりません。"));
     const { w } = M.weights(model);
     const s = M.likeness(a, b, w);
     const sort = (list) => list.map((id) => model.features.get(id)).sort((x, y) => x.sites.length - y.sites.length);
@@ -502,32 +770,28 @@
     return h(
       "article",
       { class: "details" },
-      back(),
-      h("header", {}, h("h2", {}, "似た作りの 2 つ"), h("span", { class: "meta" }, `特徴の共通度 ${Math.round(s * 100)}%`)),
-      h("p", { class: "desc" }, "呼び出し・代入・構文と、観測の結果を特徴として比べています（珍しい特徴ほど重く数えます）。同じ処理を別の形で書いているのか、意図して分けているのかは、コードを見て判断してください。"),
-      h("h3", { class: "sub" }, `共通（${shared.length}）`),
+      backButton(),
+      h("header", {}, h("h2", {}, "書き方が似ている 2 つの関数"), h("span", { class: "meta" }, `共通度 ${Math.round(s * 100)}%`)),
+      h("p", { class: "lead" }, `${M.unitLabel(a)} と ${M.unitLabel(b)} は、書き方の要素 ${shared.length} 個が共通しています。`),
+      h("p", { class: "desc" }, "呼び出し・代入・構文と観測の結果を比べています（珍しいものほど重く数えます）。同じ処理を別の形で書いているのか、意図して分けているのかは、コードを見て判断してください。"),
+      h("h4", { class: "sub" }, `共通している書き方（${shared.length} 個）`),
       h("div", { class: "chips" }, shared.slice(0, 40).map((f) => chip(f))),
-      h("h3", { class: "sub" }, "片方だけ"),
+      h("h4", { class: "sub" }, "片方にだけある書き方"),
       h("div", { class: "pair" }, side(a, onlyA), side(b, onlyB)),
     );
   }
 
-  // ---- one observer (lens) -------------------------------------------------------------
+  // ---- one observer -------------------------------------------------------------
 
   function more(key, total, limit) {
     if (total <= limit) return null;
     const open = ui.expanded.has(key);
-    return h("button", { class: "more", onclick: () => (open ? ui.expanded.delete(key) : ui.expanded.add(key), render(true)) }, open ? "折りたたむ" : `すべて表示（${total.toLocaleString()} 件）`);
+    return h("button", { class: "more", onclick: () => (open ? ui.expanded.delete(key) : ui.expanded.add(key), render()) }, open ? "折りたたむ" : `すべて表示（${total.toLocaleString()} 件）`);
   }
   const visible = (key, list, limit) => (ui.expanded.has(key) ? list : list.slice(0, limit));
 
-  function metricView(o, prev) {
-    let delta = null;
-    if (prev && prev.kind === "metric" && prev.label === o.label && typeof prev.value === "number" && typeof o.value === "number" && prev.value !== o.value) {
-      const d = o.value - prev.value;
-      delta = h("span", { class: "delta" }, (d > 0 ? "+" : "") + fmt(d));
-    }
-    return h("div", { class: "metric" }, h("div", { class: "metric-label" }, o.label || ""), h("div", { class: "metric-value" }, fmt(o.value), o.unit ? h("span", { class: "unit" }, o.unit) : null, delta));
+  function metricView(o, delta) {
+    return h("div", { class: "metric" }, h("div", { class: "metric-label" }, o.label || ""), h("div", { class: "metric-value" }, fmt(o.value), o.unit ? h("span", { class: "unit" }, o.unit) : null, delta ? h("span", { class: "delta", title: "前回から" }, signed(delta)) : null));
   }
 
   function itemsView(ob, o, key, li) {
@@ -535,18 +799,21 @@
     const max = valued ? Math.max(0, ...o.items.map((i) => i.value)) || 1 : 1;
     const fid = `o:${ob.id}/${o.label || li}`;
     const keyed = o.items.some((it) => it.key);
+    const change = diff && diff.observers.find((x) => x.id === ob.id && x.kind === "value");
+    const fresh = new Set(((change && change.lists.find((l) => l.label === (o.label || String(li)))) || {}).added || []);
     const rows = visible(key, o.items, 12).map((it) => {
       const place = model && it.path && it.line ? M.locate(model, it.path, it.line) : null;
       const u = place && model.units[place.unit];
+      const isFresh = fresh.size && fresh.has(M.itemId(it));
       return h(
         "li",
         { class: "item" + (it.severity ? " " + it.severity : "") },
-        it.severity ? h("span", { class: "sev" }, it.severity) : null,
+        it.severity ? h("span", { class: "sev" }, SEVERITY[it.severity] || it.severity) : null,
         h(
           "div",
           { class: "item-main" },
-          it.path ? h("button", { class: "link item-label", title: `${it.path}${it.line ? ":" + it.line : ""} を開く`, onclick: () => openFile(it.path, it.line) }, it.label) : h("span", { class: "item-label" }, it.label),
-          it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}${u && u.kind !== "file" ? " · " + M.unitLabel(u) : ""}${it.key ? " · " + it.key : ""}`) : null,
+          h("span", {}, isFresh ? h("span", { class: "badge fresh" }, "前回から") : null, it.path ? h("button", { class: "link item-label", title: `${it.path}${it.line ? ":" + it.line : ""} を開く`, onclick: () => openFile(it.path, it.line) }, it.label) : h("span", { class: "item-label" }, it.label)),
+          it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}${u && u.kind !== "file" && M.unitLabel(u) !== it.label ? " · " + M.unitLabel(u) : ""}${it.key && it.key !== it.label ? " · " + it.key : ""}`) : null,
         ),
         valued ? h("div", { class: "item-bar" }, fill(it.value / max), h("span", { class: "item-value" }, fmt(it.value))) : null,
       );
@@ -559,11 +826,11 @@
         "header",
         {},
         h("h3", {}, o.label || "項目"),
-        h("span", { class: "meta" }, `${o.items.length.toLocaleString()} 件${valued && o.unit ? ` · ${o.unit}` : ""}`),
-        pivotable && !keyed ? h("button", { class: "chip", title: "この項目が現れる場所を、周りの作りで比べる", onclick: () => go("compare", { pivot: fid, column: null }) }, "場所を比べる") : null,
+        h("span", { class: "meta" }, `${o.items.length.toLocaleString()} 件${valued && o.unit ? ` · 数値の単位：${o.unit}` : ""}`),
+        pivotable && !keyed ? h("button", { class: "chip", title: "この項目が現れる場所を、周りの書き方で比べます", onclick: () => go("compare", { pivot: fid, column: null }) }, "場所を比べる") : null,
       ),
-      o.items.length ? h("ul", { class: "items" }, rows) : h("p", { class: "empty" }, "0 件"),
-      o.truncated ? h("p", { class: "note" }, "上限を超えたため、残りは省略されています") : null,
+      o.items.length ? h("ul", { class: "items" }, rows) : h("p", { class: "empty" }, "該当なし（0 件）"),
+      o.truncated ? h("p", { class: "note" }, "上限を超えたため、残りは省略しています。") : null,
       more(key, o.items.length, 12),
     );
   }
@@ -589,13 +856,14 @@
   const rawView = (o) => h("pre", { class: "raw" }, JSON.stringify(o, null, 2));
 
   function lensView(ob) {
-    const p = prevOf(ob.id);
     const body = [];
-    if (ob.held) body.push(h("p", { class: "note" }, "前回、時間かメモリの上限を超えたため、この観測は自動では実行していません。観測プログラムを直すと再開します（「再観測」でもう一度試せます）。"));
-    if (ob.status === "error") body.push(h("pre", { class: "error" }, ob.error));
-    if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, `このプロジェクトには当てはまりません：${ob.reason}`));
+    const change = diff && diff.observers.find((x) => x.id === ob.id);
+    if (change) body.push(h("p", { class: "note fresh" }, "前回から：" + observerChange(change).replace(`${ob.title}：`, "")));
+    if (ob.held) body.push(h("p", { class: "note" }, "前回、時間またはメモリの上限を超えたため自動実行を止めています。観測プログラムを直すか、「再観測」でもう一度試せます。"));
+    if (ob.status === "error") body.push(h("p", { class: "note" }, "観測の実行中にエラーが起きました。"), h("pre", { class: "error" }, ob.error));
+    if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
     if (ob.status === "ok") {
-      const metrics = ob.observations.map((o, i) => (o.kind === "metric" ? metricView(o, p && p.observations[i]) : null)).filter(Boolean);
+      const metrics = ob.observations.filter((o) => o.kind === "metric").map((o) => metricView(o, change && change.metric && o === ob.observations.find((x) => x.kind === "metric") ? change.metric.to - change.metric.from : null));
       if (metrics.length) body.push(h("div", { class: "metrics" }, metrics));
       const keyedFeatures = model ? [...model.features.values()].filter((f) => f.family === "observer" && f.observer === ob.id && f.key && f.sites.some((s) => s.stmt >= 0)) : [];
       ob.observations.forEach((o, i) => {
@@ -607,41 +875,39 @@
       const met = model ? M.matches(model).filter((d) => d.columns.some((c) => c.observer === ob.id)) : [];
       for (const d of met) {
         body.push(
-          h("h3", { class: "sub" }, "名前で照らし合わせている観測"),
-          h(
-            "p",
-            { class: "note" },
-            d.columns.filter((c) => c.observer !== ob.id).map((c) => c.title).join("、"),
-            `：${d.rows.length} 個の名前のうち ${d.shared} 個が揃っている。`,
-            h("button", { class: "link", onclick: () => go("match", { match: d.id }) }, "並べて見る"),
-          ),
+          h("h4", { class: "sub" }, "名前で照らし合わせている観測"),
+          h("p", { class: "note" }, d.columns.filter((c) => c.observer !== ob.id).map((c) => `「${c.title}」`).join("、"), `：${d.rows.length} 個の名前のうち ${d.shared} 個が共通。`, h("button", { class: "link", onclick: () => go("match", { match: d.id }) }, "並べて見る")),
         );
       }
-      if (keyedFeatures.length) {
-        body.push(h("h3", { class: "sub" }, "名前（key）ごとに場所を比べる"), h("div", { class: "chips" }, keyedFeatures.sort((a, b) => b.sites.length - a.sites.length).slice(0, 30).map((f) => chip(f))));
-      }
+      if (keyedFeatures.length) body.push(h("h4", { class: "sub" }, "名前ごとに場所を比べる"), h("div", { class: "chips" }, keyedFeatures.sort((a, b) => b.sites.length - a.sites.length).slice(0, 30).map((f) => chip(f))));
     }
+    // The description leads with its first sentence; the rest (premises,
+    // limits) and how the observer ran are there when wanted.
+    const desc = ob.description || "";
+    const cut = desc.indexOf("。");
+    const lead = cut >= 0 && cut < desc.length - 1 ? desc.slice(0, cut + 1) : desc;
+    const rest = lead.length < desc.length ? desc.slice(lead.length).trim() : "";
     const cov = ob.coverage;
-    const facts = [cov ? `files() ${cov.listed.toLocaleString()} · read() ${cov.read.toLocaleString()} ファイル` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
+    const facts = [cov ? `見たファイル ${cov.listed.toLocaleString()} · 読んだファイル ${cov.read.toLocaleString()}` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
     return h(
       "article",
       { class: "details" },
-      back(),
-      h(
-        "header",
-        {},
-        h("h2", {}, ob.title),
-        h("span", { class: `badge ${ob.source}` }, SOURCE[ob.source] || ob.source),
-        h("span", { class: "spacer" }),
-        ob.path ? h("button", { class: "link", title: ob.path, onclick: () => vscode.postMessage({ type: "openObserver", path: ob.path }) }, "観測プログラム") : null,
-      ),
-      ob.description ? h("p", { class: "desc" }, ob.description) : null,
+      backButton(),
+      h("header", {}, h("h2", {}, ob.title), h("span", { class: `badge ${ob.source}` }, SOURCE[ob.source] || ob.source)),
+      lead ? h("p", { class: "desc" }, lead) : null,
       body,
-      ob.tooLarge && ob.tooLarge.length ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`) : null,
-      ob.unparsed && ob.unparsed.length ? h("p", { class: "note", title: ob.unparsed.join("\n") }, `${ob.unparsed.length} 個のファイルは構造を読めず、この結果に含まれていません`) : null,
-      ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
-      h("p", { class: "facts", title: "files() が返したファイル数と read() したファイル数。何を見たかの情報で、成否の判定ではありません" }, facts.join(" · ")),
-      ob.source === "project" ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "このプロジェクトの観測を実行しないようにする")) : null,
+      h(
+        "details",
+        { class: "evidence" },
+        h("summary", {}, "この観測の前提と実行情報"),
+        rest ? h("p", { class: "desc" }, rest) : null,
+        ob.tooLarge && ob.tooLarge.length ? h("p", { class: "note", title: ob.tooLarge.join("\n") }, `${ob.tooLarge.length} 個のファイルは大きすぎて読めず、この結果に含まれていません`) : null,
+        ob.unparsed && ob.unparsed.length ? h("p", { class: "note", title: ob.unparsed.join("\n") }, `${ob.unparsed.length} 個のファイルは構造を読めず、この結果に含まれていません`) : null,
+        ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
+        h("p", { class: "facts", title: "観測が見たファイル（files()）と読んだファイル（read()）の数。何を見たかの情報で、成否の判定ではありません" }, facts.join(" · ")),
+        ob.path ? h("p", { class: "facts" }, h("button", { class: "link", title: ob.path, onclick: () => vscode.postMessage({ type: "openObserver", path: ob.path }) }, "観測プログラムを開く")) : null,
+        ob.source === "project" ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "このプロジェクトの観測を実行しないようにする")) : null,
+      ),
     );
   }
 
@@ -652,16 +918,16 @@
     const p = state.project || { permission: "undecided", trusted: true };
     const post = (type) => () => vscode.postMessage({ type });
     const actions = p.trusted
-      ? [h("button", { onclick: post("allowProject") }, "許可して実行"), p.permission === "undecided" ? h("button", { class: "secondary", onclick: post("disallowProject") }, "許可しない") : null]
+      ? [h("button", { onclick: post("allowProject") }, "実行を許可する"), p.permission === "undecided" ? h("button", { class: "secondary", onclick: post("disallowProject") }, "許可しない") : null]
       : [h("button", { class: "secondary", onclick: post("manageTrust") }, "ワークスペースの信頼を管理")];
     return h(
       "article",
       { class: "details" },
-      back(),
-      h("header", {}, h("h2", {}, "このプロジェクトの観測"), h("span", { class: "badge project" }, SOURCE.project)),
-      h("p", { class: "desc" }, `このリポジトリには観測プログラムが ${pending.length} 個含まれています。リポジトリと一緒に届いたものなので、許可するまで実行しません。組み込みと自分の観測はそのまま使えます。`),
+      backButton(),
+      h("header", {}, h("h2", {}, "このプロジェクトの観測"), h("span", { class: "badge project" }, STATUS.pending)),
+      h("p", { class: "desc" }, `このリポジトリには観測プログラムが ${pending.length} 個含まれています。安全のため、許可するまで実行しません。組み込みと自分用の観測はそのまま使えます。`),
       !p.trusted ? h("p", { class: "note" }, "VS Code の制限モードで開いているため、許可の有無にかかわらず実行しません。") : null,
-      p.trusted && p.permission === "denied" ? h("p", { class: "note" }, "以前に「許可しない」を選んでいます。") : null,
+      p.trusted && p.permission === "denied" ? h("p", { class: "note" }, "以前は「許可しない」を選んでいます。必要であれば下から許可できます。") : null,
       h("ul", { class: "items" }, pending.map((o) => h("li", { class: "item" }, h("div", { class: "item-main" }, h("button", { class: "link item-label", title: o.path, onclick: () => vscode.postMessage({ type: "openObserver", path: o.path }) }, `${o.id}.star`))))),
       h("div", { class: "actions" }, actions),
       h("p", { class: "facts" }, "観測は、ファイルを読むことしかできない隔離された環境で、時間とメモリの上限つきで動きます。許可はこのフォルダーに記録され、あとから追加・変更された観測にも適用されます。"),
@@ -676,57 +942,60 @@
   }
 
   function shelf(report) {
-    const tiles = [];
-    tiles.push(
+    const groups = [];
+    const changes = diff && !diff.first ? diff.count : 0;
+    groups.push([
       h(
         "button",
-        { class: "tile home" + (ui.panel === "home" ? " on" : ""), title: "観測した特徴の規則と例外、似た関数", onclick: () => go("home") },
-        h("span", { class: "tile-title" }, "気付き"),
+        { class: "tile home" + (ui.panel === "home" || ui.panel === "changes" ? " on" : ""), title: "前回からの変化と、気になるところの一覧", onclick: () => go("home", null, "root") },
+        h("span", { class: "tile-title" }, "概要"),
         h("span", { class: "tile-value" }, fmt(found.length), h("span", { class: "unit" }, "件")),
+        changes ? h("span", { class: "tile-delta", title: `前回から ${changes} 件の変化` }, "変化あり") : null,
       ),
-    );
-    for (const v of state.views || []) {
+    ]);
+    const views = (state.views || []).map((v) => {
       const f = model && model.features.get(v.compare);
       const c = f ? compareOf(v.compare, false) : null;
-      tiles.push(
-        h(
-          "button",
-          { class: "tile view" + (ui.panel === "compare" && ui.pivot === v.compare ? " on" : ""), title: `保存した見方：${v.title}`, onclick: () => go("compare", { pivot: v.compare, column: null }) },
-          h("span", { class: "tile-title" }, "◇ " + v.title),
-          c ? h("span", { class: "tile-value" }, fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, `　${c.groups.length} 通り`)) : h("span", { class: "tile-value" }, h("span", { class: "tile-state" }, "見当たらない")),
-        ),
+      const ch = diff && diff.views.find((x) => x.compare === v.compare);
+      return h(
+        "button",
+        { class: "tile view" + (ui.panel === "compare" && ui.pivot === v.compare ? " on" : ""), title: `保存した見方：${v.title}（クリックで比較を開く）`, onclick: () => go("compare", { pivot: v.compare, column: null }, "root") },
+        h("span", { class: "tile-title" }, h("span", { class: "tile-kind" }, "見方"), v.title),
+        c ? h("span", { class: "tile-value" }, fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, ` ${c.groups.length} 通り`)) : h("span", { class: "tile-value" }, h("span", { class: "tile-state" }, "見当たらない")),
+        ch && ch.to.n !== ch.from.n ? h("span", { class: "tile-delta", title: "前回から" }, signed(ch.to.n - ch.from.n)) : ch ? h("span", { class: "tile-delta", title: "前回から" }, "形が変化") : null,
       );
-    }
-    for (const ob of order(report.observers)) {
+    });
+    if (views.length) groups.push(views);
+    const obs = order(report.observers).map((ob) => {
       const hl = headline(ob);
-      const d = change(ob);
-      const isNew = seenIds && !seenIds.has(ob.id);
-      const cls = ["tile", ob.status, ob.held ? "held" : "", ui.panel === "lens" && ob.id === ui.lens ? "on" : "", isNew ? "new" : "", located(ob) ? "spatial" : ""].join(" ");
-      tiles.push(
-        h(
-          "button",
-          { class: cls, title: ob.description || ob.title, onclick: () => go("lens", { lens: ob.id }) },
-          h("span", { class: "tile-title" }, ob.title),
-          h("span", { class: "tile-value" }, hl.text !== undefined ? h("span", { class: "tile-state" }, hl.text) : [fmt(hl.value), hl.unit ? h("span", { class: "unit" }, hl.unit) : null]),
-          d !== null ? h("span", { class: "tile-delta" }, (d > 0 ? "+" : "") + fmt(d)) : null,
-          located(ob) ? h("span", { class: "tile-mark", title: "地図に表示できます" }, "◎") : null,
-        ),
+      const d = headlineChange(ob);
+      const st = diff && diff.observers.find((x) => x.id === ob.id && x.kind !== "value");
+      const cls = ["tile", ob.status, ob.held ? "held" : "", ui.panel === "lens" && ob.id === ui.lens ? "on" : "", st && st.kind === "new" ? "new" : ""].join(" ");
+      return h(
+        "button",
+        { class: cls, title: ob.description || ob.title, onclick: () => go("lens", { lens: ob.id }, "root") },
+        h("span", { class: "tile-title" }, ob.title),
+        h("span", { class: "tile-value" }, hl.text !== undefined ? h("span", { class: "tile-state" }, hl.text) : [fmt(hl.value), hl.unit ? h("span", { class: "unit" }, hl.unit) : null]),
+        d ? h("span", { class: "tile-delta", title: "前回から" }, signed(d)) : st && st.kind === "new" ? h("span", { class: "tile-delta" }, "新しい") : null,
       );
-    }
+    });
     const n = (report.pending || []).length;
     if (n) {
       const trusted = !state.project || state.project.trusted;
-      tiles.push(
+      obs.push(
         h(
           "button",
-          { class: `tile pending ${ui.panel === "project" ? "on" : ""}`, title: "このプロジェクトに含まれる観測（まだ実行していません）", onclick: () => go("project") },
-          h("span", { class: "tile-title" }, "プロジェクトの観測"),
-          h("span", { class: "tile-value" }, fmt(n), h("span", { class: "tile-state" }, trusted ? "　未許可" : "　制限モード")),
+          { class: `tile pending ${ui.panel === "project" ? "on" : ""}`, title: "このリポジトリに含まれる観測です。クリックして確認・許可できます", onclick: () => go("project", null, "root") },
+          h("span", { class: "tile-title" }, h("span", { class: "tile-kind" }, trusted ? STATUS.pending : "制限モード"), "プロジェクトの観測"),
+          h("span", { class: "tile-value" }, fmt(n), h("span", { class: "unit" }, "個")),
         ),
       );
     }
-    tiles.push(h("button", { class: "tile add", title: "観測を追加", onclick: () => vscode.postMessage({ type: "newObserver" }) }, "＋"));
-    return h("nav", { class: "shelf", "aria-label": "観測" }, tiles);
+    obs.push(h("button", { class: "tile add", title: "見たいことを新しく観測として追加します（AI エージェントへの依頼文を作ります）", onclick: () => vscode.postMessage({ type: "newObserver" }) }, h("span", { class: "add-plus" }, "＋"), h("span", { class: "add-label" }, "観測を足す")));
+    groups.push(obs);
+    const nav = h("nav", { class: "shelf", "aria-label": "棚：概要・保存した見方・観測" }, groups.map((g, i) => [i ? h("span", { class: "shelf-gap", "aria-hidden": "true" }) : null, g]));
+    nav.addEventListener("scroll", () => (shelfScroll = nav.scrollLeft), { passive: true });
+    return nav;
   }
 
   // ---- tooltip -------------------------------------------------------------------
@@ -737,9 +1006,19 @@
       tip.style.display = "none";
       return;
     }
-    const rows = [h("div", { class: "tip-title" }, M.unitLabel(u)), h("div", { class: "tip-meta" }, u.kind === "file" ? u.path : `${u.path}:${u.line} · ${u.stmts.length} 文${u.depth > 1 ? ` · 入れ子 ${u.depth}` : ""}`)];
+    const rows = [h("div", { class: "tip-title" }, M.unitLabel(u))];
+    if (u.kind === "file") {
+      const parsed = model.files.get(u.path).syntax;
+      rows.push(h("div", { class: "tip-meta" }, parsed ? `ファイル · ${u.path} · 関数 ${model.files.get(u.path).fns.length} 個` : `ファイル（中の関数は読んでいません）· ${u.path}`));
+    } else {
+      rows.push(h("div", { class: "tip-meta" }, `${KIND[u.kind] || u.kind} · ${where(u.path, u.line)} · ${u.stmts.length} 文${u.depth > 1 ? ` · 入れ子 ${u.depth}` : ""}`));
+      const near = mapNeighbours(u);
+      rows.push(h("div", { class: "tip-why" }, ui.place < 0.5 ? `${where(u.path)} の関数${near.length ? ` · 似た関数 ${near.length} 個` : ""}` : near.length ? `書き方の似た関数 ${near.length} 個と線で結ばれています` : `似た関数がないため ${where(u.path)} の近くに留まっています`));
+      const ch = unitChange(u);
+      if (ch) rows.push(h("div", { class: "tip-why fresh" }, ch));
+    }
     const said = [...u.feats.keys()].map((id) => model.features.get(id)).filter((f) => f.family === "observer");
-    for (const f of said.slice(0, 6)) {
+    for (const f of said.slice(0, 4)) {
       const mine = f.sites.filter((s) => s.unit === u.index && s.item);
       const first = mine[0] && mine[0].item;
       const value = first && typeof first.value === "number" ? ` ${fmt(first.value)}${f.unit ? " " + f.unit : ""}` : "";
@@ -748,8 +1027,51 @@
     tip.replaceChildren(...rows);
     tip.style.display = "block";
     const box = mapHost.getBoundingClientRect();
-    tip.style.left = Math.min(ev.clientX - box.left + 14, box.width - 280) + "px";
-    tip.style.top = Math.min(ev.clientY - box.top + 14, box.height - 120) + "px";
+    tip.style.left = Math.max(4, Math.min(ev.clientX - box.left + 14, box.width - 290)) + "px";
+    tip.style.top = Math.max(4, Math.min(ev.clientY - box.top + 14, box.height - 130)) + "px";
+  }
+
+  // ---- the map's key -------------------------------------------------------------
+
+  function legendOpen() {
+    return ui.legend === undefined ? !!(state && state.guide) : ui.legend;
+  }
+
+  function renderLegend() {
+    if (!legendEl) return;
+    const close = () => {
+      ui.legend = false;
+      persist();
+      vscode.postMessage({ type: "guideSeen" });
+      renderLegend();
+    };
+    if (!legendOpen()) {
+      legendEl.className = "legend closed";
+      legendEl.replaceChildren(h("button", { class: "secondary legend-open", title: "星図の見かた", onclick: () => ((ui.legend = true), persist(), renderLegend()) }, "見かた"));
+      return;
+    }
+    const row = (sym, text) => h("li", {}, h("span", { class: "sym" }, sym), text);
+    legendEl.className = "legend";
+    legendEl.replaceChildren(
+      h("header", {}, h("strong", {}, "星図の見かた"), h("span", { class: "spacer" }), h("button", { class: "link", title: "閉じる（右上の「見かた」でまた開けます）", onclick: close }, "×")),
+      h(
+        "ul",
+        {},
+        row("●", "星：関数。大きいほど文が多く、周りの輪が多いほど入れ子が深い"),
+        row("○", "小さな円：TypeScript / JavaScript のファイル"),
+        row("◇", "ひし形：そのほかのファイル（中の関数は読まず、ファイル単位）"),
+        row("色", "フォルダー。同じフォルダーは同じ色"),
+        row("―", "線：書き方が似ている関数どうし"),
+        row("⇄", "位置：上の「並べ方」で、書かれた場所 ⇄ 書き方の似かた"),
+        diff && !diff.first ? row("◌", "輪の印：前回から追加（実線）・変化（点線）した関数") : null,
+      ),
+      h("p", {}, "クリック：詳しく見る · ダブルクリック：コードを開く · ドラッグ・ホイール：移動・拡大"),
+    );
+  }
+
+  function renderCaption() {
+    if (!captionEl) return;
+    captionEl.textContent = PLACE_CAPTION.find(([t]) => ui.place < t)[1];
   }
 
   // ---- page ---------------------------------------------------------------------
@@ -759,23 +1081,33 @@
     mapHost = h("div", { class: "map-holder" });
     const canvas = h("canvas", { class: "map", tabindex: "0", "aria-label": "コードの星図" });
     tip = h("div", { class: "tip" });
-    mapHost.append(canvas, tip);
+    legendEl = h("div", { class: "legend" });
+    captionEl = h("div", { class: "caption" });
+    mapHost.append(canvas, tip, legendEl, captionEl);
     map = window.AdhucMap.createMap(canvas, {
       hover: (u, ev) => showTip(u, ev),
-      select: (u) => (u ? go("unit", { unit: u.id }) : ui.panel === "unit" ? go("home") : null),
+      select: (u) => {
+        showTip(null);
+        if (u) go("unit", { unit: u.id });
+        else if (ui.panel === "unit") back();
+      },
       open: (u) => openFile(u.path, u.kind === "file" ? undefined : u.line),
     });
   }
 
-  function render(keepScroll) {
+  function render() {
     if (!state) return;
     const report = state.report;
-    const sideEl = document.querySelector(".side");
-    const scroll = keepScroll && sideEl ? sideEl.scrollTop : 0;
-    const slider = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(ui.place * 100)), class: "place", title: "星の位置を決めるもの：左はコードが書かれている場所（ディレクトリ・ファイル）、右は作りの似かた（呼び出し・代入・観測の結果）" });
+    const oldSide = document.querySelector(".side");
+    if (oldSide && oldSide.dataset.key) scrolls.set(oldSide.dataset.key, oldSide.scrollTop);
+    const oldShelf = document.querySelector(".shelf");
+    if (oldShelf) shelfScroll = oldShelf.scrollLeft;
+
+    const slider = h("input", { type: "range", min: "0", max: "100", value: String(Math.round(ui.place * 100)), class: "place", "aria-label": "並べ方", title: "星の並べ方を切り替えます。左は同じフォルダー・ファイルごとに集まり、右は書き方の似た関数どうしが引き寄せ合います" });
     const onPlace = () => {
       ui.place = Number(slider.value) / 100;
       persist();
+      renderCaption();
       if (map) map.setPlace(ui.place);
     };
     slider.addEventListener("input", onPlace);
@@ -783,13 +1115,12 @@
     const header = h(
       "header",
       { class: "top" },
-      h("div", { class: "brand", onclick: () => go("home") }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "コードを、みせものに。")),
+      h("div", { class: "brand", title: "概要へ", onclick: () => go("home", null, "root") }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "コードを、みせものに。")),
       h("span", { class: "spacer" }),
-      report ? h("label", { class: "placer" }, h("span", {}, "場所"), slider, h("span", {}, "性質")) : null,
-      report ? h("span", { class: "meta", title: scopeText(report) }, `${report.fileCount.toLocaleString()} files${report.scope.mode === "git" ? "" : "（git 管理外）"}${report.scope.truncated ? "・上限で打ち切り" : ""}`) : null,
+      report ? h("label", { class: "placer" }, h("span", { class: "placer-name" }, "並べ方"), h("span", {}, "書かれた場所"), slider, h("span", {}, "書き方の似かた")) : null,
       h("span", { class: "meta running" }, state.running ? "観測中…" : ""),
-      h("button", { class: "secondary", title: "地図を全体が見える大きさに戻す", onclick: () => map && map.fit() }, "全体"),
-      h("button", { class: "secondary", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),
+      h("button", { class: "secondary", title: "拡大・移動した星図を、全体が収まる位置に戻します", onclick: () => map && map.fit() }, "全体表示"),
+      h("button", { class: "secondary", title: "今のコードを読み直して、星図と結果を最新にします（ふだんはファイルの保存で自動）", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),
     );
     const error = state.error ? h("pre", { class: "error banner" }, state.error) : null;
     if (!report) {
@@ -807,53 +1138,94 @@
     else if (ui.panel === "pair") side = pairView();
     else if (ui.panel === "match") side = matchView();
     else if (ui.panel === "project") side = projectView(report);
+    else if (ui.panel === "changes") side = changesView();
     else side = homeView(report);
 
     ensureMap();
-    const stage = h("div", { class: "stage" }, h("main", { class: "home" }, h("section", { class: "map-area" }, mapHost), h("aside", { class: "side" }, side)));
-    app.replaceChildren(header, error || "", stage, shelf(report));
+    const key = keyOf(here());
+    const aside = h("aside", { class: "side", "data-key": key }, side);
+    const stage = h("div", { class: "stage" }, h("main", { class: "home" }, h("section", { class: "map-area" }, mapHost), aside));
+    const bar = shelf(report);
+    app.replaceChildren(header, error || "", stage, bar);
+    aside.scrollTop = scrolls.get(key) || 0;
+    bar.scrollLeft = shelfScroll;
+    // The tile in use stays in sight without jumping the shelf around.
+    const on = bar.querySelector(".tile.on");
+    if (on) {
+      const a = on.getBoundingClientRect(), b = bar.getBoundingClientRect();
+      if (a.left < b.left || a.right > b.right) on.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    renderLegend();
+    renderCaption();
     map.resize();
     map.setOverlay(overlayFor());
+    map.setMarks(marksFor());
     map.select(ui.panel === "unit" && unitOf(ui.unit) ? unitOf(ui.unit).index : null);
-    const s = document.querySelector(".side");
-    if (s && keepScroll) s.scrollTop = scroll;
   }
 
   function scopeText(report) {
     return report.scope.mode === "git"
-      ? "git が管理するファイル（追跡中、または未追跡で .gitignore の対象外）だけを観測しています"
-      : `git リポジトリではないため、隠しファイル・node_modules を除くファイルを観測しています${report.scope.truncated ? "（ファイル数の上限で打ち切り）" : ""}`;
+      ? "git が管理するファイル（追跡中、または未追跡で .gitignore の対象外）だけを見ています"
+      : `git リポジトリではないため、隠しファイル・node_modules を除くファイルを見ています${report.scope.truncated ? "（ファイル数の上限で打ち切り）" : ""}`;
   }
 
-  // Left / right walk the shelf, like a home screen.
+  // ---- what the user looked at -----------------------------------------------------
+
+  function refreshChanges() {
+    if (!model || counting || !state || !state.report) return;
+    snap = M.snapshot(model, state.report, { found, views: state.views, at: Date.now() });
+    diff = baseline === undefined ? null : M.changes(baseline, snap);
+  }
+
+  // A report counts as looked at when the user does something in the panel
+  // while it is shown. A long pause before that starts a new visit: the
+  // extension then compares with what was seen before the pause.
+  function touched() {
+    const now = Date.now();
+    if (lastTouch && now - lastTouch > VISIT_GAP_MS) vscode.postMessage({ type: "visit" });
+    lastTouch = now;
+    if (snap && state && state.generation !== seenGeneration && now - shownAt >= DWELL_MS) {
+      seenGeneration = state.generation;
+      vscode.postMessage({ type: "seen", snapshot: Object.assign({}, snap, { at: now }) });
+    }
+  }
+  for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(type, touched, { passive: true, capture: true });
+  let moved = 0;
+  window.addEventListener("mousemove", () => (Date.now() - moved > 3000 ? ((moved = Date.now()), touched()) : null), { passive: true });
+
+  // Left / right walk the shelf, like a home screen; Escape goes back.
   window.addEventListener("keydown", (ev) => {
     if (!state || !state.report || ev.target.closest("input, textarea")) return;
-    if (ev.key === "Escape") return go("home");
+    if (ev.key === "Escape") return back();
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-    const stops = [{ panel: "home" }, ...(state.views || []).map((v) => ({ panel: "compare", pivot: v.compare })), ...order(state.report.observers).map((o) => ({ panel: "lens", lens: o.id }))];
+    const stops = [{ panel: "home" }, ...(state.views || []).map((v) => ({ panel: "compare", pivot: v.compare, column: null })), ...order(state.report.observers).map((o) => ({ panel: "lens", lens: o.id }))];
     const i = stops.findIndex((s) => s.panel === ui.panel && (s.panel !== "compare" || s.pivot === ui.pivot) && (s.panel !== "lens" || s.lens === ui.lens));
     const next = stops[(Math.max(0, i) + (ev.key === "ArrowRight" ? 1 : stops.length - 1)) % stops.length];
-    go(next.panel, next);
+    go(next.panel, next, "root");
     ev.preventDefault();
   });
 
   window.addEventListener("message", (ev) => {
     const msg = ev.data;
     if (msg.type === "show") {
-      go(msg.panel || "project");
+      go(msg.panel || "project", null, "root");
+      return;
+    }
+    if (msg.type === "baseline") {
+      baseline = msg.baseline || null;
+      refreshChanges();
+      render();
       return;
     }
     if (msg.type !== "state") return;
     if (msg.same) msg.report = state && state.report; // only the rest changed
     const fresh = msg.report && (!model || msg.generation !== lastGeneration);
-    if (msg.generation !== lastGeneration && state && state.report) {
-      previous = state.report;
-      seenIds = new Set(previous.observers.map((o) => o.id));
-    }
+    const viewsChanged = state && JSON.stringify(state.views) !== JSON.stringify(msg.views);
     lastGeneration = msg.generation;
     state = msg;
     if (fresh) {
       model = M.build(msg.report);
+      shownAt = Date.now();
       ensureMap();
       map.setModel(model, { place: ui.place });
       // Counting discoveries is the slow part on large projects: the map is
@@ -869,11 +1241,12 @@
           console.error("Adhuc: counting discoveries failed", e);
         } finally {
           counting = false;
-          render(true);
+          refreshChanges();
+          render();
         }
       }, 30);
-    }
-    render(true);
+    } else if (viewsChanged) refreshChanges();
+    render();
   });
   vscode.postMessage({ type: "ready" });
 })();
