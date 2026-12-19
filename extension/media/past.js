@@ -21,24 +21,28 @@
       loaded: false,
       none: null, // "no-git" | "no-commits" | an error message
       commits: [], // oldest first: [{ id, time, subject }]
+      ids: [], // theirs
       scales: new Map(), // commit -> { files, added, removed }
-      complete: false, // all scales are known
+      lines: null, // how many lines there were at each commit, once all scales are known
       truncated: false,
       indexOf: (id) => (index.has(id) ? index.get(id) : -1),
       before: (id) => (index.get(id) > 0 ? h.commits[index.get(id) - 1].id : null),
       ready: (id) => states.has(id),
       error: (id) => (states.get(id) || {}).error || "",
       list,
-      addScales: (list) => list.forEach((s) => h.scales.set(s.id, s)),
+      addScales,
       receive,
       ask,
+      forget,
       report: (id) => reportOf(filesAt(id)),
+      model: (report) => M.outline(report, shapes),
       diff: (from, to) => diff(filesAt(from), filesAt(to)),
       size: () => ({ states: states.size, structures: structures.size }),
     };
     let index = new Map();
     const states = new Map(); // commit -> { files: [[path, size, blob, language]], error }
     const structures = new Map(); // "<blob>.<language>" -> structure, or { skipped: reason }
+    let shapes = M.newShapes(); // what outlines share, for as long as a structure is held
     let request = 0;
     let waiting = []; // commits asked for, in the order they will come
 
@@ -46,9 +50,26 @@
       h.loaded = true;
       h.none = msg.none || null;
       h.commits = [...msg.commits].reverse();
+      h.ids = h.commits.map((c) => c.id);
       h.truncated = !!(msg.truncated || msg.shallow);
-      h.complete = false;
+      h.lines = null;
       index = new Map(h.commits.map((c, i) => [c.id, i]));
+    }
+
+    // addScales takes in how much commits changed. With the last of them, the
+    // lines at each commit are known: what was added so far, less what was
+    // removed. When the oldest commits are missing, now says how many there are
+    // at the newest, to count back from. Without that, or with a commit
+    // missing, the lines stay unknown.
+    function addScales(list, done, now) {
+      for (const s of list) h.scales.set(s.id, s);
+      if (!done || (h.truncated && now === undefined) || h.commits.some((c) => !h.scales.has(c.id))) return;
+      let n = 0;
+      const lines = h.commits.map((c) => {
+        const s = h.scales.get(c.id);
+        return (n += s ? s.added - s.removed : 0);
+      });
+      h.lines = now === undefined ? lines : lines.map((x) => x + now - n);
     }
 
     // ask makes sure the commits in need are on their way, and after them the
@@ -74,6 +95,15 @@
       const used = new Set();
       for (const s of states.values()) for (const f of s.files) if (f[3]) used.add(f[2] + "." + f[3]);
       for (const key of structures.keys()) if (!used.has(key)) structures.delete(key);
+    }
+
+    // forget lets everything go that can be read again.
+    function forget() {
+      request++; // nothing on its way counts
+      waiting = [];
+      states.clear();
+      structures.clear();
+      shapes = M.newShapes();
     }
 
     // receive takes one state. One asked for earlier may leave out structures
@@ -120,7 +150,7 @@
       fileCount: files.length,
       scope: { mode: "git" },
       files: files.map((f) => ({ path: f.path, size: f.size })),
-      observers: [], // observers say what is true of the code of today
+      observers: [], // what one of them says here is put in when it is known (trend.js)
       syntax: { status: "ok", files: parsed, skipped, statements },
     };
   }
@@ -213,12 +243,13 @@
     return Object.assign(h, {
       loaded: true,
       commits,
-      complete: true,
+      ids: commits.map((c) => c.id),
       indexOf: (id) => (index.has(id) ? index.get(id) : -1),
       before: (id) => (index.get(id) > 0 ? commits[index.get(id) - 1].id : null),
       ready: () => true,
       ask: () => {},
-      report: (id) => reports[index.get(id)],
+      report: (id) => Object.assign({}, reports[index.get(id)]),
+      forget: () => {},
       diff: (from, to) => diff(at(from), at(to)),
     });
   }

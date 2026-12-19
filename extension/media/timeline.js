@@ -8,9 +8,13 @@
 
   const ROW = 46; // height of a row, as in main.css
 
-  // h: the page's element builder. hooks: pick(id or null), play(), step(±1).
+  // Why a graph has no number at a commit. None of these is a zero.
+  const GAP = { none: "まだ数えていません", waiting: "数えています…", skipped: "対象がありません", error: "数えられませんでした", absent: "結果にこの数がありません" };
+
+  // h: the page's element builder. hooks: pick(id or null), play(), step(±1),
+  // and for what the graph shows, open() and close().
   function create(h, hooks) {
-    const s = { hist: null, at: null, want: null, playing: false, now: "", today: 0 };
+    const s = { hist: null, at: null, want: null, playing: false, now: "", graph: null };
     const commits = () => (s.hist ? s.hist.commits : []);
     const pos = () => {
       const id = s.want || s.at;
@@ -121,8 +125,13 @@
     const next = h("button", { class: "icon", title: "ひとつ後のコミット（→）", "aria-label": "ひとつ後のコミット", onclick: () => hooks.step(1) }, icon(NEXT));
     const play = h("button", { class: "play", onclick: () => hooks.play() });
     const canvas = h("canvas", { class: "track", role: "slider", tabindex: "0", "aria-label": "履歴のどの時点を見るか", "aria-valuemin": "0" });
-    const bubble = h("div", { class: "bubble" });
-    const player = h("div", { class: "player" }, prev, play, next, h("div", { class: "track-holder" }, canvas, bubble));
+    const bubble = h("div", { class: "bubble" }), cursor = h("div", { class: "cursor" });
+    // What the graph is of, and how much that is at the moment shown.
+    const title = h("button", { class: "link graph-title", onclick: () => hooks.open() });
+    const value = h("span", { class: "graph-value" }), state = h("span", { class: "graph-state" });
+    const close = h("button", { class: "link graph-close", title: "観測の推移を閉じて、全体の行数に戻します", "aria-label": "観測の推移を閉じる", onclick: () => hooks.close() }, "×");
+    const head = h("div", { class: "graph-head" }, title, close, value, state);
+    const player = h("div", { class: "player" }, prev, play, next, h("div", { class: "track-holder" }, head, canvas, cursor, bubble));
 
     const at = (ev) => {
       const r = canvas.getBoundingClientRect();
@@ -142,37 +151,53 @@
       const i = at(ev);
       if (dragging) pickAt(i);
       const c = commits()[i];
-      bubble.textContent = c ? `${when(c)}　${c.subject}` : s.nowWord;
+      const q = known.get(i);
+      const was = q && q.v !== undefined && known.get(i - 1);
+      const step = was && was.v !== undefined && q.v !== was.v ? `（ひとつ前から ${q.v > was.v ? "+" : "−"}${number(Math.abs(q.v - was.v))}${unit()}）` : "";
+      bubble.replaceChildren(h("div", {}, c ? `${when(c)}　${c.subject}` : s.nowWord), s.graph ? h("div", { class: "bubble-value" }, h("b", {}, said(q)), step, (q && q.note) || "") : "");
       const r = canvas.getBoundingClientRect();
-      bubble.style.display = "block";
+      cursor.style.display = bubble.style.display = "block";
+      cursor.style.left = 8 + (i / Math.max(1, commits().length)) * (r.width - 16) + "px";
       const x = Math.max(0, Math.min(ev.clientX - r.left - bubble.offsetWidth / 2, r.width - bubble.offsetWidth));
       bubble.style.left = x + "px";
     });
     canvas.addEventListener("pointerup", () => (dragging = false));
     canvas.addEventListener("pointercancel", () => (dragging = false));
-    canvas.addEventListener("pointerleave", () => (bubble.style.display = "none"));
+    canvas.addEventListener("pointerleave", () => (cursor.style.display = bubble.style.display = "none"));
     new ResizeObserver(() => drawTrack()).observe(canvas.parentElement || player);
     new ResizeObserver(() => drawRows(true)).observe(scroller);
 
-    // The track is the project's silhouette: how many lines there were at each
-    // commit, as git counts them.
-    let heights = null;
-    function silhouette() {
-      heights = null;
-      if (!s.hist || !s.hist.complete) return;
-      let total = 0, max = 1;
-      const out = commits().map((c) => {
-        const x = s.hist.scales.get(c.id);
-        if (x) total += x.added - x.removed;
-        max = Math.max(max, total);
-        return total;
-      });
-      heights = out.map((v) => Math.max(0, v) / max);
+    // ---- the graph ---------------------------------------------------------------
+    //
+    // graph: { name, label, unit, note, state, closes, points }. A point is
+    // { i, v } (the number v at commit i; the present is the last i) or
+    // { i, gap, text } (why there is none). One height is one number: it starts
+    // at 0, and where there is no number nothing is drawn.
+
+    let known = new Map(); // commit index -> point
+    let drawnGraph = null;
+    const number = (v) => v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    const unit = () => (s.graph.unit ? " " + s.graph.unit : "");
+    const said = (q) => (!q ? GAP.none : q.v === undefined ? GAP[q.gap] + (q.text ? `：${q.text.split("\n").pop()}` : "") : `${number(q.v)}${unit()}${q.more ? "以上" : ""}`);
+
+    function drawHead() {
+      const g = s.graph;
+      head.style.visibility = g ? "" : "hidden";
+      if (!g) return;
+      const q = known.get(pos());
+      title.replaceChildren(g.name, g.label ? h("span", { class: "graph-label" }, ` › ${g.label}`) : "");
+      title.title = g.note;
+      title.disabled = !g.closes;
+      value.textContent = q ? (q.v === undefined ? GAP[q.gap] : said(q)) : GAP.none;
+      value.title = q && q.text ? q.text : "";
+      value.classList.toggle("is-gap", !q || q.v === undefined);
+      state.textContent = g.state;
+      close.style.display = g.closes ? "" : "none";
     }
 
     function drawTrack() {
-      const box = canvas.parentElement && canvas.parentElement.getBoundingClientRect();
-      if (!box || !box.width || !s.hist) return;
+      const box = canvas.getBoundingClientRect();
+      if (!box.width || !s.hist) return;
       const dpr = window.devicePixelRatio || 1;
       const w = box.width, hgt = box.height;
       canvas.width = Math.round(w * dpr);
@@ -180,48 +205,85 @@
       const ctx = canvas.getContext("2d");
       ctx.scale(dpr, dpr);
       const css = getComputedStyle(player);
-      const glow = css.getPropertyValue("--glow").trim() || "#e2c08d", fg = css.color;
+      const colour = (name, other) => css.getPropertyValue(name).trim() || other;
+      const glow = colour("--glow", "#e2c08d");
       const n = commits().length;
       const p = pos();
-      const x = (i) => 8 + (i / Math.max(1, n)) * (w - 16);
+      const points = s.graph ? s.graph.points : [];
+      let lo = 0, hi = 0;
+      for (const q of points) if (q.v !== undefined) (lo = Math.min(lo, q.v)), (hi = Math.max(hi, q.v));
       const base = hgt - 6;
-      const y = (i) => base - (heights ? (heights[Math.min(i, n - 1)] || 0) * (hgt - 16) : 0);
-      const area = (from, to, alpha) => {
-        if (to < from) return;
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.moveTo(x(from), base);
-        // At most a point per pixel, however long the history is.
-        const jump = Math.max(1, Math.floor((to - from) / w));
-        for (let i = from; i < to; i += jump) ctx.lineTo(x(i), y(i));
-        ctx.lineTo(x(to), y(to));
-        ctx.lineTo(x(to), base);
-        ctx.fill();
-      };
-      if (heights) {
-        area(0, p, 0.42);
-        area(p, n, 0.13);
+      const x = (i) => 8 + (i / Math.max(1, n)) * (w - 16);
+      const y = (v) => base - ((v - lo) / (hi - lo || 1)) * (hgt - 12);
+      // Stretches without a gap, each a line over an area. Twice: up to the
+      // moment shown, and what comes after it.
+      const stretches = [];
+      let cur = null;
+      for (const q of points) {
+        if (q.v === undefined) cur = null;
+        else if (cur) cur.push(q);
+        else stretches.push((cur = [q]));
       }
-      ctx.globalAlpha = 0.35;
-      ctx.fillStyle = fg;
-      ctx.fillRect(8, base, w - 16, 1);
-      // Where the user is.
+      const trace = (list) => {
+        if (list.length === 1) return void (ctx.moveTo(x(list[0].i) - 1, y(list[0].v)), ctx.lineTo(x(list[0].i) + 1, y(list[0].v)));
+        // At most a point per half pixel, however long the history is.
+        let last = -1;
+        list.forEach((q, k) => {
+          if (k && k < list.length - 1 && x(q.i) - last < 0.5) return;
+          last = x(q.i);
+          if (k) ctx.lineTo(last, y(q.v));
+          else ctx.moveTo(last, y(q.v));
+        });
+      };
+      ctx.fillStyle = ctx.strokeStyle = glow;
+      ctx.lineWidth = 1.25;
+      for (const [from, to, area, line] of [[0, x(p), 0.36, 0.95], [x(p), w, 0.11, 0.35]]) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(from, 0, to - from, hgt);
+        ctx.clip();
+        for (const list of stretches) {
+          const a = x(list[0].i) - (list.length === 1 ? 1 : 0), b = x(list[list.length - 1].i) + (list.length === 1 ? 1 : 0);
+          ctx.beginPath();
+          trace(list);
+          ctx.globalAlpha = line;
+          ctx.stroke();
+          ctx.lineTo(b, y(0));
+          ctx.lineTo(a, y(0));
+          ctx.globalAlpha = area;
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      ctx.fillStyle = colour("--removed", "#c74e39");
+      for (const q of points) if (q.gap === "error") ctx.fillRect(x(q.i) - 1, base - 4, 2, 4);
+      ctx.globalAlpha = 0.3;
+      ctx.fillStyle = css.color;
+      ctx.fillRect(8, base + 1, w - 16, 1);
+      // Where the user is, on the line when there is a number.
+      const q = known.get(p);
+      const here = p >= n ? colour("--added", glow) : glow;
+      const top = q && q.v !== undefined ? y(q.v) : base;
       ctx.globalAlpha = 1;
-      ctx.fillStyle = p >= n ? css.getPropertyValue("--added").trim() || glow : glow;
-      ctx.fillRect(x(p) - 0.75, 3, 1.5, base - 3);
+      ctx.fillStyle = ctx.strokeStyle = here;
+      ctx.fillRect(x(p) - 0.75, 2, 1.5, base - 1);
       ctx.beginPath();
-      ctx.arc(x(p), base, 4, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.arc(x(p), Math.max(4, top), 3.5, 0, Math.PI * 2);
+      if (q && q.v !== undefined) ctx.fill();
+      else {
+        ctx.fillStyle = colour("--vscode-editor-background", "#1e1e1e");
+        ctx.fill();
+        ctx.stroke();
+      }
       canvas.setAttribute("aria-valuemax", String(n));
       canvas.setAttribute("aria-valuenow", String(p));
-      canvas.setAttribute("aria-valuetext", p >= n ? s.nowWord : `${when(commits()[p])} ${commits()[p].subject}`);
+      canvas.setAttribute("aria-valuetext", (p >= n ? s.nowWord : `${when(commits()[p])} ${commits()[p].subject}`) + (s.graph ? `、${s.graph.name} ${said(q)}` : ""));
     }
 
     // ---- both ------------------------------------------------------------------
 
-    // update shows where the user is. history: the commits or their scales changed.
-    function update(next_, history) {
+    // update shows where the user is. list: the commits or their scales changed.
+    function update(next_, list) {
       const moved = next_.at !== s.at || next_.want !== s.want || next_.hist !== s.hist;
       Object.assign(s, next_);
       const n = commits().length;
@@ -239,11 +301,12 @@
       play.classList.toggle("on", s.playing);
       prev.disabled = !n || pos() <= 0;
       next.disabled = present;
-      if (history || !heights) silhouette(); // (the history may have come before there was a page)
+      if (s.graph !== drawnGraph) known = new Map(((drawnGraph = s.graph) ? s.graph.points : []).map((q) => [q.i, q]));
       rows.style.height = n * ROW + "px";
       if (moved && !present) follow();
       if (moved && present && s.at === null) scroller.scrollTop = top = 0;
-      drawRows(true);
+      if (moved || list) drawRows(true);
+      drawHead();
       drawTrack();
     }
 

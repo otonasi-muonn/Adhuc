@@ -23,6 +23,7 @@
   // in a following statement of the same block, or nested in one of those.
   const SAME = 0, INSIDE = 1, NEXT = 2, DEEP = 3;
   const MAX_REGION = 200; // following statements of a block that count as around a site
+  const branches = (kind) => CONTROL.has(kind) && kind !== "break" && kind !== "continue" && kind !== "return";
 
   // ---- building --------------------------------------------------------------
 
@@ -116,7 +117,7 @@
       const u = m.units[st.unit];
       u.stmts.push(st.index);
       u.depth = Math.max(u.depth, st.depth);
-      if (CONTROL.has(st.kind) && st.kind !== "break" && st.kind !== "continue" && st.kind !== "return") u.branches++;
+      if (branches(st.kind)) u.branches++;
     }
 
     // The code's own features.
@@ -160,10 +161,122 @@
       }
     }
     for (const u of m.units) {
-      u.size = u.kind === "file" ? (m.files.get(u.path).syntax ? u.stmts.length : Math.round((m.files.get(u.path).size || 0) / 40)) : u.stmts.length;
+      u.count = u.stmts.length;
+      u.size = sizeOf(u, m.files.get(u.path));
     }
     return m;
   }
+
+  // How large a unit is: its statements, or for a file not read, its bytes.
+  const sizeOf = (u, file) => (u.kind === "file" && !file.syntax ? Math.round((file.size || 0) / 40) : u.count);
+
+  // ---- an outline ------------------------------------------------------------
+  //
+  // Moving through time shows another state of the whole project at every step,
+  // though only a few files differ. An outline is the part of a model the map
+  // needs: the files, and their functions with what they are made of. That
+  // depends only on a file's contents, so it is worked out once for each
+  // structure (shapes keeps it) and put together anew for each commit. The
+  // statements and features are built when somebody looks into them.
+
+  const newShapes = () => ({ of: new WeakMap(), ids: new Map() }); // ids: feature -> its number in prints
+
+  // shape is what build would say of one file's units, in places of its own.
+  function shape(s, shapes) {
+    let out = shapes.of.get(s.statements); // (the same array in every report a structure is in)
+    if (out) return out;
+    const units = [];
+    const chains = new Set();
+    const siblings = new Map();
+    const add = (u) => units.push(Object.assign(u, { count: 0, depth: 0, branches: 0, print: new Set() }));
+    for (const fn of s.functions) {
+      let local = fn.name;
+      if (!local) {
+        const k = (siblings.get(fn.parent) || 0) + 1;
+        siblings.set(fn.parent, k);
+        local = `λ${k}`;
+      }
+      let chain = fn.parent >= 0 ? units[fn.parent].chain + "/" + local : local;
+      if (chains.has(chain)) {
+        let k = 2;
+        while (chains.has(`${chain}#${k}`)) k++;
+        chain = `${chain}#${k}`;
+      }
+      chains.add(chain);
+      add({ chain, name: fn.name, kind: fn.kind, line: fn.line, end: fn.end, parent: fn.parent, params: fn.params });
+    }
+    add({ chain: "", name: "", kind: "file", line: 1, end: 0, parent: -1, params: 0 });
+    const number = (id) => shapes.ids.get(id) ?? (shapes.ids.set(id, shapes.ids.size), shapes.ids.size - 1);
+    for (const st of s.statements) {
+      const u = units[st.fn >= 0 ? st.fn : units.length - 1];
+      u.count++;
+      u.depth = Math.max(u.depth, st.depth);
+      if (branches(st.kind)) u.branches++;
+      for (const c of st.calls || []) u.print.add(number("call:" + c));
+      for (const a of st.assigns || []) u.print.add(number("assign:" + a));
+      if (CONTROL.has(st.kind)) u.print.add(number("kind:" + st.kind));
+    }
+    for (const u of units) u.print = Int32Array.from(u.print);
+    out = { functions: units.slice(0, -1), top: units[units.length - 1] };
+    shapes.of.set(s.statements, out);
+    return out;
+  }
+
+  const NOTHING = { chain: "", name: "", kind: "file", line: 1, end: 0, parent: -1, params: 0, count: 0, depth: 0, branches: 0, print: new Int32Array(0) };
+
+  class Unit {
+    constructor(m, path, s, base) {
+      this.m = m;
+      this.index = m.units.length;
+      this.id = `${path}::${s.chain}`;
+      this.path = path;
+      this.parent = s.parent >= 0 ? base + s.parent : -1;
+      for (const k of ["chain", "name", "kind", "line", "end", "params", "count", "depth", "branches", "print"]) this[k] = s[k];
+      this.size = sizeOf(this, m.files.get(path));
+      m.units.push(this);
+      m.unitById.set(this.id, this);
+    }
+    get stmts() {
+      return this.m.full().units[this.index].stmts;
+    }
+    get feats() {
+      return this.m.full().units[this.index].feats;
+    }
+  }
+
+  class Outline {
+    constructor(report, shapes) {
+      this.report = report;
+      this.files = new Map();
+      this.units = [];
+      this.unitById = new Map();
+      this.syntax = report.syntax;
+      const parsed = new Map(report.syntax.files.map((f) => [f.path, f]));
+      for (const f of report.files) this.files.set(f.path, { path: f.path, size: f.size, syntax: parsed.get(f.path) || null, unit: -1, fns: [] });
+      for (const file of this.files.values()) {
+        if (!file.syntax) continue;
+        file.shape = shape(file.syntax, shapes);
+        const base = this.units.length;
+        for (const s of file.shape.functions) file.fns.push(new Unit(this, file.path, s, base).index);
+      }
+      for (const file of this.files.values()) file.unit = new Unit(this, file.path, file.shape ? file.shape.top : NOTHING, 0).index;
+    }
+    full() {
+      return this.deep || (this.deep = build(this.report));
+    }
+    // say puts in what observers say, once it is known.
+    say(observers) {
+      this.report.observers = observers;
+      this.deep = null;
+    }
+  }
+  for (const part of ["stmts", "blocks", "features", "keyed", "partial", "unplaced"])
+    Object.defineProperty(Outline.prototype, part, {
+      get() {
+        return this.full()[part];
+      },
+    });
+  const full = (m) => (m.full ? m.full() : m);
 
   // Files that are stars on the map even when nothing was read or said about them.
   const SOURCE = /\.(go|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|py|rb|rs|java|kt|swift|c|h|cc|cpp|hpp|cs|php|dart|lua|scala|ex|exs|hs|sh|ps1|star|zig|gd|css|scss|html|sql)$/i;
@@ -206,6 +319,7 @@
   // function containing it. A function's own first line belongs to the
   // function, not to the statement that declares it.
   function locate(m, path, line) {
+    m = full(m);
     const file = m.files.get(path);
     if (!file || !file.syntax || !line) return { stmt: null, unit: file ? file.unit : -1 };
     if (!file.lines) lineIndex(m, file);
@@ -213,6 +327,18 @@
     const si = line < file.lines.stmt.length ? file.lines.stmt[line] : -1;
     const stmt = si >= 0 && m.stmts[si].unit === unitIndex ? m.stmts[si] : null;
     return { stmt, unit: unitIndex };
+  }
+
+  // unitAt is the unit locate finds, without looking into statements.
+  function unitAt(m, path, line) {
+    const file = m.files.get(path);
+    if (!file) return -1;
+    // In document order the innermost function comes last.
+    for (let i = line ? file.fns.length - 1 : -1; i >= 0; i--) {
+      const u = m.units[file.fns[i]];
+      if (u.line <= line && line <= u.end) return u.index;
+    }
+    return file.unit;
   }
 
   // lineIndex records, for each line of a file, the innermost function and
@@ -288,6 +414,7 @@
   // of them. Columns are the features found around at least two sites (or
   // any, with all), most common first.
   function compare(m, pivotId, opts) {
+    m = full(m);
     const pivot = m.features.get(pivotId);
     if (!pivot) return null;
     const all = opts && opts.all;
@@ -343,6 +470,7 @@
   // them, and lists the sites that do not: "followed by X in 4 of 5". It also
   // finds functions of a similar make-up in different places.
   function discoveries(m, opts) {
+    m = full(m);
     const limit = (opts && opts.limit) || 24;
     const presence = blockPresence(m);
     const out = [];
@@ -452,17 +580,18 @@
 
   // weights gives each feature its rarity among units: sharing a rare feature
   // says more than sharing a common one.
-  function weights(m, use) {
+  function weights(m) {
+    m = full(m);
     const df = new Map();
     let units = 0;
     for (const u of m.units) {
       if (!u.feats.size) continue;
       units++;
-      for (const id of u.feats.keys()) if (!use || use(m.features.get(id))) df.set(id, (df.get(id) || 0) + 1);
+      for (const id of u.feats.keys()) df.set(id, (df.get(id) || 0) + 1);
     }
     const w = new Map();
     for (const [id, n] of df) w.set(id, Math.log(1 + units / n));
-    return { w, df, units };
+    return w;
   }
 
   function likeness(a, b, w) {
@@ -480,51 +609,80 @@
     return either ? both / either : 0;
   }
 
-  // neighbours returns, for each unit, its most alike units (weighted
-  // Jaccard). Candidates come from shared features that are not everywhere,
-  // so the cost follows the data, not the square of the units.
+  // prints gives each unit the features it has, as numbers.
+  function prints(m) {
+    if (m.full) return m.units.map((u) => u.print);
+    const ids = new Map();
+    for (const id of m.features.keys()) ids.set(id, ids.size);
+    return m.units.map((u) => Int32Array.from(u.feats.keys(), (id) => ids.get(id)));
+  }
+
+  // neighbours returns, for each unit, its most alike units: likeness() with
+  // weights(), for every pair that could reach min. Candidates come from shared
+  // features that are not everywhere, so the cost follows the data, not the
+  // square of the units. It is counted for every commit that is shown: numbers
+  // in arrays instead of names in maps make it several times faster.
   function neighbours(m, opts) {
     const k = (opts && opts.k) || 4;
     const min = (opts && opts.min) || 0.22;
-    const use = opts && opts.use;
-    const { w, df, units } = weights(m, use);
+    const has = prints(m);
+    const features = has.reduce((max, print) => print.reduce((x, id) => Math.max(x, id + 1), max), 0);
+    const df = new Int32Array(features);
+    let units = 0;
+    for (const print of has) {
+      if (print.length) units++;
+      for (const id of print) df[id]++;
+    }
+    const w = Float64Array.from(df, (n) => (n ? Math.log(1 + units / n) : 0));
     const cap = Math.max(8, Math.min(60, Math.ceil(units * 0.05)));
-    const posting = new Map();
-    for (const u of m.units) {
-      for (const id of u.feats.keys()) {
-        const n = df.get(id);
-        if (!n || n < 2 || n > cap) continue;
-        if (!posting.has(id)) posting.set(id, []);
-        posting.get(id).push(u.index);
+    // The units of each feature that counts for candidates, one list after another.
+    const next = new Int32Array(features + 1);
+    for (let id = 0; id < features; id++) next[id + 1] = next[id] + (df[id] >= 2 && df[id] <= cap ? df[id] : 0);
+    const end = next.slice(1);
+    const list = new Int32Array(next[features]);
+    const fill = next.slice();
+    const total = new Float64Array(has.length);
+    has.forEach((print, a) => {
+      for (const id of print) {
+        total[a] += w[id];
+        if (fill[id] < end[id]) list[fill[id]++] = a;
       }
+    });
+    const near = has.map(() => []);
+    const shared = new Int32Array(has.length); // how many of those features a later unit shares with a
+    const mine = new Int32Array(features).fill(-1);
+    has.forEach((print, a) => {
+      const met = [];
+      for (const id of print) {
+        mine[id] = a;
+        if (next[id] === end[id]) continue;
+        next[id]++; // past a itself: units come in order
+        for (let i = next[id]; i < end[id]; i++) if (shared[list[i]]++ === 0) met.push(list[i]);
+      }
+      for (const b of met) {
+        const n = shared[b];
+        shared[b] = 0;
+        if (n < 2) continue;
+        let both = 0;
+        for (const id of has[b]) if (mine[id] === a) both += w[id];
+        // Rounded, so that equals are equal in whatever order they were added up.
+        const s = Math.round((both / (total[a] + total[b] - both)) * 1e9) / 1e9;
+        if (s < min) continue;
+        near[a].push({ unit: b, s });
+        near[b].push({ unit: a, s });
+      }
+    });
+    for (const l of near) {
+      l.sort((x, y) => y.s - x.s || x.unit - y.unit);
+      l.length = Math.min(l.length, k);
     }
-    const shared = new Map(); // "a,b" -> shared rare features
-    for (const list of posting.values()) {
-      for (let i = 0; i < list.length; i++)
-        for (let j = i + 1; j < list.length; j++) {
-          const key = list[i] * 1048576 + list[j];
-          shared.set(key, (shared.get(key) || 0) + 1);
-        }
-    }
-    const near = m.units.map(() => []);
-    for (const [key, n] of shared) {
-      if (n < 2) continue;
-      const a = Math.floor(key / 1048576), b = key % 1048576;
-      const s = likeness(m.units[a], m.units[b], w);
-      if (s < min) continue;
-      near[a].push({ unit: b, s });
-      near[b].push({ unit: a, s });
-    }
-    for (const list of near) {
-      list.sort((x, y) => y.s - x.s);
-      list.length = Math.min(list.length, k);
-    }
-    return { near, w };
+    return near;
   }
 
   // similarPairs: functions in different places whose make-up is alike.
   function similarPairs(m) {
-    const { near, w } = neighbours(m, { k: 3, min: 0.5 });
+    const near = neighbours(m, { k: 3, min: 0.5 });
+    const w = weights(m);
     const out = [];
     const done = new Set();
     near.forEach((list, a) => {
@@ -561,6 +719,7 @@
   // items: lists that share enough keys are about the same things, so a key
   // missing from one of them stands out. Neither observer knows the other.
   function matches(m) {
+    m = full(m);
     // One column per observer: its lists together say which keys it knows.
     const byObserver = new Map();
     for (const l of m.keyed.values()) {
@@ -644,6 +803,7 @@
 
   // snapshot summarises a report as built into m. opts: { found, views, at }.
   function snapshot(m, report, opts) {
+    m = full(m);
     const o = opts || {};
     const structure = !!(m.syntax && m.syntax.status === "ok");
     const units = {};
@@ -795,7 +955,8 @@
     return u.name || `名前のない関数（${u.line} 行目）`;
   }
 
-  const api = { build, locate, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, isSource, REL: { SAME, INSIDE, NEXT, DEEP } };
+  const outline = (report, shapes) => new Outline(report, shapes);
+  const api = { build, outline, newShapes, locate, unitAt, region, compare, discoveries, matches, neighbours, likeness, weights, featureLabel, unitLabel, snapshot, changes, mergeSnapshot, findKey, itemId, isSource, REL: { SAME, INSIDE, NEXT, DEEP } };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.AdhucModel = api;
 })(this);

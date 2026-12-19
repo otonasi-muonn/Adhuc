@@ -25,7 +25,7 @@
   const parentDir = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 
   function createMap(canvas, hooks) {
-    const ctx = canvas.getContext("2d");
+    let ctx = canvas.getContext("2d"); // what is painted on: the map, or its layer (see draw)
     const view = { x: 0, y: 0, k: 1 }; // pan and zoom (world -> screen: (p - 0) * k + centre + pan)
     const st = {
       model: null,
@@ -45,7 +45,10 @@
       changed: new Map(), // unit id -> time it changed (a pulse)
       sprites: new Map(),
       positions: new Map(), // id -> {x, y}, kept across reports
-      neighbours: null,
+      near: [], // unit index -> the units most like it
+      layer: null, // what stands still, painted once (see draw)
+      glide: null, // the view is on its way: { from, to, start }
+      dust: false, // the stars of today are drawn while they are not there yet
       marks: new Map(), // unit index -> "new" | "changed": since the user last looked
       saved: null, // the view before a comparison was framed, to come back to
       pace: Infinity, // simulation steps per frame at most
@@ -77,7 +80,7 @@
       if (back) st.sky = null;
       const update = st.positions.size > 0;
       st.model = model;
-      st.neighbours = M.neighbours(model, { k: 5, min: 0.14 });
+      st.near = M.neighbours(model, { k: 6, min: 0.14 });
       if (prevFeats.size)
         for (const u of model.units) {
           const before = prevFeats.get(u.id);
@@ -193,6 +196,7 @@
         n.held = true;
         n.pinned = true;
       }
+      st.sim.repin();
     }
 
     function release() {
@@ -201,6 +205,7 @@
         n.held = false;
         n.pinned = false;
       }
+      st.sim.repin();
     }
 
     // reset forgets where everything was (another project is shown).
@@ -238,13 +243,14 @@
       };
       // Which units are drawn: functions (the largest, when there are very
       // many) and the files they are in, plus source files and files that
-      // observers said something about.
-      const fns = m.units.filter((u) => u.kind !== "file" && u.stmts.length > 0);
+      // observers said something about (in the past: the ones they do today).
+      const fns = m.units.filter((u) => u.kind !== "file" && u.count > 0);
       fns.sort((a, b) => b.size - a.size || (a.id < b.id ? -1 : 1));
       st.hidden = Math.max(0, fns.length - MAX_FUNCTIONS);
       const shown = fns.slice(0, MAX_FUNCTIONS);
       const files = new Set(shown.map((u) => u.path));
-      for (const u of m.units) if (u.kind === "file" && (M.isSource(u.path) || u.feats.size || m.files.get(u.path).syntax)) files.add(u.path);
+      const spoken = (u) => (st.sky ? st.sky.home.has(u.id) : u.feats.size);
+      for (const u of m.units) if (u.kind === "file" && (M.isSource(u.path) || m.files.get(u.path).syntax || spoken(u))) files.add(u.path);
       const sorted = [...files].sort();
       const order = new Map(sorted.map((p, i) => [p, i]));
       // Each directory its own hue; the golden angle keeps neighbours apart.
@@ -255,11 +261,14 @@
       }
 
       // Directory anchors, placed on a radial tree for a calm start.
+      const firstIn = new Map(); // directory -> its first file
+      sorted.forEach((p, i) => {
+        for (let d = parentDir(p); !firstIn.has(d); d = parentDir(d)) firstIn.set(d, i);
+      });
       const dirNode = (path) => {
         if (dirs.has(path)) return dirs.get(path);
         const depth = path ? path.split("/").length : 0;
-        const first = sorted.findIndex((p) => p === path || p.startsWith(path ? path + "/" : ""));
-        const a = (first / Math.max(1, sorted.length)) * Math.PI * 2;
+        const a = ((firstIn.has(path) ? firstIn.get(path) : -1) / Math.max(1, sorted.length)) * Math.PI * 2;
         const n = add({ id: "dir:" + path, type: "dir", path, r: 0, charge: 0.6, x: Math.cos(a) * depth * 60, y: Math.sin(a) * depth * 60, gravity: depth ? 0.01 : 0.05 });
         dirs.set(path, n);
         if (path) {
@@ -274,7 +283,7 @@
         const parsed = !!m.files.get(path).syntax;
         const dir = dirNode(path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
         const a = (order.get(path) / Math.max(1, sorted.length)) * Math.PI * 2;
-        const own = parsed ? Math.max(0, u.stmts.length) : u.size;
+        const own = u.size;
         const r = parsed ? 3.2 + Math.min(6, Math.sqrt(own) * 0.6) : 2.4 + Math.min(9, Math.sqrt(own) * 0.9);
         const n = add({ id: u.id, type: "file", unit: u, parsed, r, charge: 1 + r / 5, x: dir.x + Math.cos(a) * 30 + S.hash(u.id) * 8, y: dir.y + Math.sin(a) * 30 + S.hash(u.id + "y") * 8, hue: hue(path) });
         byUnit.set(u.index, n);
@@ -297,7 +306,7 @@
       const gone = new Map(); // path of a removed file -> its star
       const goneStar = (u, at, r) => {
         const j = S.hash(u.id) * Math.PI * 2;
-        const n = add({ id: "gone:" + u.id, gone: true, type: u.kind === "file" ? "file" : "fn", unit: u, parsed: u.kind === "file" && !!u.stmts.length, r, charge: 1 + r / 4, x: at.x + Math.cos(j) * (12 + r), y: at.y + Math.sin(j) * (12 + r), hue: hue(u.path) });
+        const n = add({ id: "gone:" + u.id, gone: true, type: u.kind === "file" ? "file" : "fn", unit: u, parsed: u.kind === "file" && !!u.count, r, charge: 1 + r / 4, x: at.x + Math.cos(j) * (12 + r), y: at.y + Math.sin(j) * (12 + r), hue: hue(u.path) });
         const p = placeOf(u.id);
         if (p) Object.assign(n, { x: p.x, y: p.y, pinned: true });
         links.push({ a: n.index, b: at.index, len: at.r + r + 8, k: 1, type: "gone" });
@@ -311,10 +320,10 @@
       }
       // Likeness.
       const seen = new Set();
-      st.neighbours.near.forEach((list, a) => {
+      st.near.forEach((list, a) => {
         const na = byUnit.get(a);
         if (!na || na.type !== "fn") return;
-        for (const { unit: b, s } of list) {
+        for (const { unit: b, s } of list.slice(0, 5)) {
           const nb = byUnit.get(b);
           if (!nb || nb.type !== "fn") continue;
           const key = Math.min(a, b) + "," + Math.max(a, b);
@@ -414,12 +423,13 @@
       // A pulse that has run its course goes before drawing: the last frame
       // drawn stays on screen once nothing moves.
       const now = performance.now();
+      if (st.glide) along(now);
       for (const [id, t] of st.changed) if (now - t >= PULSE_MS) st.changed.delete(id);
       draw();
       // When the layout comes to rest, frame it, unless the user moved the view.
       if (st.wasBusy && !busy && !st.touched) st.sky ? inSight() : fit(true);
       st.wasBusy = busy;
-      if (busy || st.changed.size || st.dying.length || now < st.bornUntil || st.reaching) kick();
+      if (busy || st.changed.size || st.dying.length || now < st.bornUntil || st.reaching || st.glide) kick();
     }
 
     function resize() {
@@ -462,21 +472,69 @@
 
     // A soft round glow, drawn once per hue and reused.
     function sprite(h, c) {
-      const key = h + (c.light ? "l" : "d");
+      h = Math.round(h);
+      const key = c.light ? h : -1 - h;
       let img = st.sprites.get(key);
       if (img) return img;
-      img = document.createElement("canvas");
-      img.width = img.height = 64;
-      const g = img.getContext("2d");
+      const own = new OffscreenCanvas(64, 64);
+      const g = own.getContext("2d");
       const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
       grad.addColorStop(0, color(h, 80, c.light ? 0.5 : 0.9, c));
       grad.addColorStop(0.25, color(h, 66, c.light ? 0.25 : 0.35, c));
       grad.addColorStop(1, color(h, 50, 0, c));
       g.fillStyle = grad;
       g.fillRect(0, 0, 64, 64);
+      img = own.transferToImageBitmap(); // (drawn thousands of times a frame: much faster than a canvas)
       st.sprites.set(key, img);
       return img;
     }
+
+    // Thousands of stars and lines have a few dozen looks between them: a hue,
+    // and how opaque, in sixteenths. Setting a colour costs more than a circle
+    // does, so what looks the same is painted one after another. (Not as one
+    // path: long paths take the graphics processor longer.) style sets the
+    // colours, shape paints a list of what was put in.
+    function looks(style, shape) {
+      const all = new Map();
+      return {
+        put(hue, opacity, ...what) {
+          const look = Math.round(hue) * 32 + Math.round(opacity * 16);
+          const list = all.get(look);
+          if (list) list.push(...what);
+          else all.set(look, what);
+        },
+        paint() {
+          for (const [look, list] of all) {
+            ctx.globalAlpha = (look % 32) / 16;
+            style(Math.floor(look / 32));
+            shape(list);
+          }
+        },
+      };
+    }
+
+    const circles = (how) => (list) => {
+      for (let i = 0; i < list.length; i += 3) {
+        ctx.beginPath();
+        ctx.arc(list[i], list[i + 1], list[i + 2], 0, Math.PI * 2);
+        ctx[how]();
+      }
+    };
+    const diamonds = (list) => {
+      for (let i = 0; i < list.length; i += 3) {
+        ctx.beginPath();
+        diamond(list[i], list[i + 1], list[i + 2]);
+        ctx.stroke();
+      }
+    };
+    const segments = (list) => {
+      for (let i = 0; i < list.length; i += 2) {
+        ctx.beginPath();
+        ctx.moveTo(list[i].x, list[i].y);
+        ctx.lineTo(list[i + 1].x, list[i + 1].y);
+        ctx.stroke();
+      }
+    };
 
     function toScreen(n) {
       return { x: n.x * view.k + st.size.w / 2 + view.x, y: n.y * view.k + st.size.h / 2 + view.y };
@@ -527,39 +585,6 @@
       ctx.scale(view.k, view.k);
       const px = 1 / view.k;
 
-      // Dust: the stars of today that are not there at this time.
-      for (const n of st.ghosts) {
-        if (!n.home || n.type === "dir") continue;
-        ctx.globalAlpha = c.light ? 0.3 : 0.22;
-        ctx.fillStyle = color(n.hue, 60, 1, c);
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, Math.max(0.9 * px, n.r * 0.14), 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Threads: the directory tree and each function's home.
-      ctx.lineWidth = px;
-      for (const l of st.links) {
-        if (l.type === "like" || l.type === "gone") continue;
-        const a = st.nodes[l.a], b = st.nodes[l.b];
-        const alpha = l.type === "tree" ? 0.06 + (1 - t) * 0.12 : 0.04 + (1 - t) * 0.1;
-        ctx.strokeStyle = l.type === "tree" ? c.muted : color(b.hue === undefined ? a.hue : b.hue, 60, 1, c);
-        ctx.globalAlpha = (focus ? alpha * 0.4 : alpha) * Math.min(growth(a, now), growth(b, now));
-        line(a, b);
-      }
-      // Likeness: brighter as nature takes over.
-      for (const l of st.links) {
-        if (l.type !== "like") continue;
-        const a = st.nodes[l.a], b = st.nodes[l.b];
-        const on = st.selected && (a === st.selected || b === st.selected);
-        ctx.strokeStyle = on ? c.fg : color(a.hue, 70, 1, c);
-        ctx.globalAlpha = on ? 0.7 : (0.08 + t * 0.5) * Math.min(1, l.s * 1.5) * (focus ? 0.4 : 1) * Math.min(growth(a, now), growth(b, now));
-        ctx.lineWidth = on ? 1.5 * px : px;
-        line(a, b);
-      }
-      ctx.lineWidth = px;
-      ctx.globalAlpha = 1;
-
       // Overlay lines (compare: the sites of the pivot form a figure).
       if (ov && ov.kind === "compare" && ov.path && ov.path.length > 1) {
         ctx.strokeStyle = c.accent;
@@ -577,7 +602,7 @@
         ctx.globalAlpha = 1;
       }
 
-      // Stars.
+      // Stars that are going out.
       ctx.globalCompositeOperation = c.light ? "source-over" : "lighter";
       st.dying = st.dying.filter((n) => now - n.at < FADE_MS);
       for (const n of st.dying) {
@@ -586,79 +611,37 @@
         ctx.globalAlpha = (c.light ? 0.5 : 0.85) * (1 - p) * (1 - p);
         ctx.drawImage(sprite(n.hue, c), n.x - glow, n.y - glow, glow * 2, glow * 2);
       }
-      // Next to what changed, what did not glows less. In the past always, so
-      // that the sky does not flicker while it plays.
-      const calm = st.sky || st.marks.size ? 0.55 : 1;
-      for (const n of st.nodes) {
-        if (n.type !== "fn" || n.gone) continue;
-        const emph = focus ? focus.get(n.unit.index) : undefined;
-        const dim = focus && emph === undefined;
-        const g = sprite(emphHue(n, emph, ov), c);
-        const b = growth(n, now);
-        // A star being born flares a little before it settles.
-        const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0)) * (b < 1 ? b * (1 + (1 - b) * 1.6) : 1);
-        ctx.globalAlpha = (dim ? 0.18 : (c.light ? 0.5 : 0.85) * (emph || st.marks.has(n.unit.index) ? 1 : calm)) * b;
-        ctx.drawImage(g, n.x - glow, n.y - glow, glow * 2, glow * 2);
-      }
       ctx.globalCompositeOperation = "source-over";
-      for (const n of st.nodes) {
-        if (n.type === "dir") continue;
-        if (n.gone) {
-          ctx.globalAlpha = focus ? 0.25 : 0.8;
-          ctx.strokeStyle = c.removed;
-          ctx.lineWidth = 1.2 * px;
-          const r = Math.max(3 * px, n.r * 0.6);
-          ctx.beginPath();
-          if (n.type === "file" && !n.parsed) diamond(n.x, n.y, r);
-          else ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-          ctx.moveTo(n.x - r * 1.35, n.y + r * 1.35);
-          ctx.lineTo(n.x + r * 1.35, n.y - r * 1.35);
-          ctx.stroke();
-          continue;
+
+      // What stands still is painted once, on a layer, and again only when
+      // something about it changes. In the past that is nearly everything: the
+      // stars that are born or find their place move over it. While the view
+      // glides outwards, the layer is as it will be at the end, scaled.
+      if (st.sky) {
+        let moving = 0; // which ones do
+        for (const n of st.nodes) if ((n.moves = !n.pinned || (n.born !== undefined && now < st.bornUntil) || st.changed.has(n.id))) moving = (moving * 31 + n.index + 1) | 0;
+        const at = st.glide && st.glide.to.k <= view.k ? st.glide.to : view;
+        const of = [st.nodes, ov, st.marks, st.selected, st.dust, moving, t, at.x, at.y, at.k, w, h, dpr, ...Object.values(c)];
+        if (!st.layer || of.some((x, i) => x !== st.layer.of[i])) {
+          const on = st.layer ? st.layer.on : new OffscreenCanvas(1, 1);
+          Object.assign(on, { width: canvas.width, height: canvas.height }); // (clears it)
+          st.layer = { on, of };
+          const map = ctx;
+          ctx = on.getContext("2d");
+          ctx.setTransform(dpr * at.k, 0, 0, dpr * at.k, dpr * (w / 2 + at.x), dpr * (h / 2 + at.y));
+          paint((n) => !n.moves, true, c, 1 / at.k, now);
+          ctx = map;
         }
-        const emph = focus ? focus.get(n.unit.index) : undefined;
-        const dim = focus && emph === undefined;
-        const b = growth(n, now);
-        if (n.type === "file") {
-          ctx.globalAlpha = (dim ? 0.25 : 0.85) * b;
-          ctx.strokeStyle = emph ? emphColor(emph, c) : color(n.hue, 62, 1, c);
-          ctx.lineWidth = (emph ? 2 : 1.2) * px;
-          ctx.beginPath();
-          if (n.parsed) ctx.arc(n.x, n.y, n.r * b, 0, Math.PI * 2);
-          else diamond(n.x, n.y, n.r * b);
-          ctx.stroke();
-          ring(n, dim, b, c, px);
-          continue;
-        }
-        const core = Math.max(1.2 * px, n.r * 0.42) * b;
-        ctx.globalAlpha = (dim ? 0.3 : 1) * b;
-        ctx.fillStyle = emph ? emphColor(emph, c) : color(n.hue, c.light ? 50 : 82, 1, c);
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, core, 0, Math.PI * 2);
-        ctx.fill();
-        // Nesting depth as fine orbits: deeper functions look more intricate.
-        if (n.unit.depth > 1 && !dim) {
-          ctx.strokeStyle = color(n.hue, 70, 0.35, c);
-          ctx.lineWidth = 0.8 * px;
-          for (let d = 1; d < Math.min(n.unit.depth, 6); d++) {
-            ctx.beginPath();
-            ctx.arc(n.x, n.y, core + d * Math.max(1.6 * px, n.r * 0.16), 0, Math.PI * 2);
-            ctx.stroke();
-          }
-        }
-        ring(n, dim, b, c, px);
-        const changed = st.changed.get(n.id);
-        if (changed) {
-          const p = Math.min(1, (now - changed) / PULSE_MS);
-          ctx.strokeStyle = st.sky ? c.modified : c.accent;
-          ctx.globalAlpha = 1 - p;
-          ctx.lineWidth = 1.5 * px;
-          ctx.beginPath();
-          ctx.arc(n.x, n.y, n.r + (4 + p * 18) * px, 0, Math.PI * 2);
-          ctx.stroke();
-        }
+        ctx.save();
+        const by = view.k / at.k;
+        ctx.setTransform(by, 0, 0, by, dpr * (w / 2 + view.x - (w / 2 + at.x) * by), dpr * (h / 2 + view.y - (h / 2 + at.y) * by));
+        ctx.drawImage(st.layer.on, 0, 0);
+        ctx.restore();
+        paint((n) => n.moves, false, c, px, now);
+      } else {
+        st.layer = null;
+        paint(() => true, true, c, px, now);
       }
-      ctx.globalAlpha = 1;
 
       // Sigils: in a comparison, each site shows which of the columns are
       // around it. The same sigil means the same make-up.
@@ -690,6 +673,128 @@
       ctx.globalAlpha = 1;
       ctx.restore();
       labels(c, focus);
+    }
+
+    // paint draws the stars that are in, and their threads; a thread goes with
+    // the end that is in when still is false, and needs both when it is true.
+    function paint(isIn, still, c, px, now) {
+      const t = st.place;
+      const ov = st.overlay;
+      const focus = ov ? ov.units : null; // unit index -> emphasis
+      const nodes = st.nodes.filter(isIn);
+
+      // Dust: the stars of today that are not there at this time, when the
+      // user wants to see them. (What is drawn never changes what is where.)
+      const dust = looks((hue) => (ctx.fillStyle = color(hue, 60, 1, c)), circles("fill"));
+      for (const n of still && st.dust ? st.ghosts : []) if (n.home && n.type !== "dir") dust.put(n.hue, c.light ? 0.3 : 0.22, n.x, n.y, Math.max(0.9 * px, n.r * 0.14));
+      dust.paint();
+
+      // Threads: the directory tree and each function's home.
+      // Likeness: brighter as nature takes over.
+      ctx.lineWidth = px;
+      const threads = (style, alpha) => looks((hue) => ((ctx.strokeStyle = style(hue)), (ctx.globalAlpha *= alpha * (focus ? 0.4 : 1))), segments);
+      const tree = threads(() => c.muted, 0.06 + (1 - t) * 0.12);
+      const home = threads((hue) => color(hue, 60, 1, c), 0.04 + (1 - t) * 0.1);
+      const like = threads((hue) => color(hue, 70, 1, c), 0.08 + t * 0.5);
+      const own = []; // those of the selected star
+      for (const l of st.links) {
+        const a = st.nodes[l.a], b = st.nodes[l.b];
+        if (still ? !isIn(a) || !isIn(b) : !isIn(a) && !isIn(b)) continue;
+        const grown = Math.min(growth(a, now), growth(b, now));
+        if (l.type === "tree") tree.put(0, grown, a, b);
+        else if (l.type === "home") home.put(b.hue === undefined ? a.hue : b.hue, grown, a, b);
+        else if (l.type === "like" && st.selected && (a === st.selected || b === st.selected)) own.push(a, b);
+        else if (l.type === "like") like.put(a.hue, Math.min(1, l.s * 1.5) * grown, a, b);
+      }
+      for (const some of [tree, home, like]) some.paint();
+      ctx.globalAlpha = 0.7;
+      ctx.strokeStyle = c.fg;
+      ctx.lineWidth = 1.5 * px;
+      segments(own);
+      ctx.lineWidth = px;
+      ctx.globalAlpha = 1;
+
+      // Next to what changed, what did not glows less. In the past always, so
+      // that the sky does not flicker while it plays.
+      const calm = st.sky || st.marks.size ? 0.55 : 1;
+      for (const n of nodes) {
+        if (n.type !== "fn" || n.gone) continue;
+        const emph = focus ? focus.get(n.unit.index) : undefined;
+        const dim = focus && emph === undefined;
+        const g = sprite(emphHue(n, emph, ov), c);
+        const b = growth(n, now);
+        // A star being born flares a little before it settles.
+        const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0)) * (b < 1 ? b * (1 + (1 - b) * 1.6) : 1);
+        ctx.globalAlpha = (dim ? 0.18 : (c.light ? 0.5 : 0.85) * (emph || st.marks.has(n.unit.index) ? 1 : calm)) * b;
+        ctx.drawImage(g, n.x - glow, n.y - glow, glow * 2, glow * 2);
+      }
+      ctx.globalCompositeOperation = "source-over";
+      const fileStyle = (hue) => (ctx.strokeStyle = color(hue, 62, 1, c));
+      const files = looks(fileStyle, circles("stroke")), others = looks(fileStyle, diamonds);
+      const cores = looks((hue) => (ctx.fillStyle = color(hue, c.light ? 50 : 82, 1, c)), circles("fill"));
+      const orbits = looks((hue) => (ctx.strokeStyle = color(hue, 70, 0.35, c)), circles("stroke"));
+      for (const n of nodes) {
+        if (n.type === "dir" || n.gone) continue;
+        const emph = focus ? focus.get(n.unit.index) : undefined;
+        const dim = focus && emph === undefined;
+        const b = growth(n, now);
+        if (n.type === "file") {
+          if (!emph) (n.parsed ? files : others).put(n.hue, (dim ? 0.25 : 0.85) * b, n.x, n.y, n.r * b);
+          continue;
+        }
+        const core = coreOf(n, px) * b;
+        if (!emph) cores.put(n.hue, (dim ? 0.3 : 1) * b, n.x, n.y, core);
+        // Nesting depth as fine orbits: deeper functions look more intricate.
+        for (let d = 1; !dim && d < Math.min(n.unit.depth, 6); d++) orbits.put(n.hue, b, n.x, n.y, core + d * Math.max(1.6 * px, n.r * 0.16));
+      }
+      ctx.lineWidth = 1.2 * px;
+      files.paint();
+      others.paint();
+      cores.paint();
+      ctx.lineWidth = 0.8 * px;
+      orbits.paint();
+      // What stands out is painted one by one, over the rest.
+      for (const n of nodes) {
+        if (n.type === "dir") continue;
+        if (n.gone) {
+          ctx.globalAlpha = focus ? 0.25 : 0.8;
+          ctx.strokeStyle = c.removed;
+          ctx.lineWidth = 1.2 * px;
+          const r = Math.max(3 * px, n.r * 0.6);
+          ctx.beginPath();
+          if (n.type === "file" && !n.parsed) diamond(n.x, n.y, r);
+          else ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+          ctx.moveTo(n.x - r * 1.35, n.y + r * 1.35);
+          ctx.lineTo(n.x + r * 1.35, n.y - r * 1.35);
+          ctx.stroke();
+          continue;
+        }
+        const emph = focus ? focus.get(n.unit.index) : undefined;
+        const dim = focus && emph === undefined;
+        const b = growth(n, now);
+        if (emph) {
+          ctx.globalAlpha = (n.type === "file" ? 0.85 : 1) * b;
+          ctx.strokeStyle = ctx.fillStyle = emphColor(emph, c);
+          ctx.lineWidth = 2 * px;
+          ctx.beginPath();
+          if (n.type === "file" && !n.parsed) diamond(n.x, n.y, n.r * b);
+          else ctx.arc(n.x, n.y, (n.type === "file" ? n.r : coreOf(n, px)) * b, 0, Math.PI * 2);
+          if (n.type === "file") ctx.stroke();
+          else ctx.fill();
+        }
+        ring(n, dim, b, c, px);
+        const changed = n.type === "fn" && st.changed.get(n.id);
+        if (changed) {
+          const p = Math.min(1, (now - changed) / PULSE_MS);
+          ctx.strokeStyle = st.sky ? c.modified : c.accent;
+          ctx.globalAlpha = 1 - p;
+          ctx.lineWidth = 1.5 * px;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r + (4 + p * 18) * px, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      ctx.globalAlpha = 1;
     }
 
     // ring marks a star as new (solid) or changed (dashed), against whatever
@@ -734,12 +839,7 @@
       return emph.sev ? c[emph.sev] || c.accent : emph.odd ? c.accent : c.fg;
     }
 
-    function line(a, b) {
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.stroke();
-    }
+    const coreOf = (n, px) => Math.max(1.2 * px, n.r * 0.42);
 
     function diamond(x, y, r) {
       ctx.moveTo(x, y - r);
@@ -860,6 +960,7 @@
       }
       if (!animate) {
         Object.assign(view, target);
+        st.glide = null;
         kick();
         return;
       }
@@ -868,20 +969,17 @@
     }
 
     function glide(target) {
-      const from = { ...view };
-      const start = performance.now();
-      const step = (now) => {
-        // A frame's timestamp can be earlier than start: below 0, the easing
-        // overshoots backwards and the zoom can turn negative.
-        const p = Math.max(0, Math.min(1, (now - start) / 450));
-        const e = 1 - Math.pow(1 - p, 3);
-        view.k = from.k + (target.k - from.k) * e;
-        view.x = from.x + (target.x - from.x) * e;
-        view.y = from.y + (target.y - from.y) * e;
-        draw();
-        if (p < 1) requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
+      st.glide = { from: { ...view }, to: target, start: performance.now() };
+      kick();
+    }
+
+    // along takes the view to where it is at this time of a glide.
+    function along(now) {
+      const { from, to, start } = st.glide;
+      const p = Math.min(1, (now - start) / 450);
+      const e = 1 - Math.pow(1 - p, 3);
+      for (const c of ["k", "x", "y"]) view[c] = p === 1 ? to[c] : from[c] + (to[c] - from[c]) * e;
+      if (p === 1) st.glide = null;
     }
 
     // frameUnits flies the view to some units; restoreView goes back to
@@ -954,6 +1052,7 @@
     canvas.addEventListener("mousedown", (ev) => {
       st.dragging = { x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y, moved: false };
       st.touched = true;
+      st.glide = null;
       canvas.style.cursor = "grabbing";
     });
     window.addEventListener("mouseup", (ev) => {
@@ -977,6 +1076,7 @@
       (ev) => {
         ev.preventDefault();
         st.touched = true;
+        st.glide = null;
         hooks.moved(true);
         const rect = canvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left - st.size.w / 2, my = ev.clientY - rect.top - st.size.h / 2;
@@ -1020,6 +1120,11 @@
       return out;
     }
 
+    function setDust(on) {
+      st.dust = on;
+      kick();
+    }
+
     function setMarks(marks) {
       st.marks = marks || new Map();
       kick();
@@ -1040,7 +1145,7 @@
       kick();
     }
 
-    return { setModel, reset, setPlace, setOverlay, setMarks, select, reveal, frame: frameUnits, restoreView, fit: showAll, resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
+    return { setModel, near: (ui) => st.near[ui] || [], reset, setPlace, setOverlay, setMarks, setDust, select, reveal, frame: frameUnits, restoreView, fit: showAll, resize, stats: () => ({ nodes: st.nodes.length, hidden: st.hidden, links: st.links.length }), screenOf: (ui) => (st.byUnit.get(ui) ? toScreen(st.byUnit.get(ui)) : null) };
   }
 
   // sigil draws a site's make-up: one spoke per column, solid when the

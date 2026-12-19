@@ -1,7 +1,7 @@
 // Serves the repository for the browser harness (index.html), and answers what
 // the page asks about a project's past with the real engine:
 //   node tools/webview/serve.js <project>   then open http://127.0.0.1:8765/tools/webview/
-// /report, /history and /past?at=<ids> are the engine's own output. (/report also
+// /report, /history, /past?at=<ids> and /observed?observe=<id> are the engine's own output. (/report also
 // runs the observers that came with <project>: use it on your own projects.)
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -21,6 +21,7 @@ http
       "/history": ["history"],
       "/worktree": ["history", "--status"],
       "/past": ["history", "--at", url.searchParams.get("at") || "", "--have", "-"],
+      "/observed": ["history", "--at", "-", "--observe", url.searchParams.get("observe") || "", "--project"],
     }[url.pathname];
     if (args) {
       const child = spawn(exe, [args[0], "--root", project, ...args.slice(1)], { stdio: ["pipe", "pipe", "inherit"] });

@@ -14,13 +14,14 @@
   const vscode = {
     getState: () => api.getState(),
     postMessage(msg) {
-      if (!tour) return api.postMessage(msg);
+      if (!tour || msg.type === "setting") return api.postMessage(msg);
       if (["openFile", "openPast", "openObserver"].includes(msg.type)) api.postMessage({ type: "openTourFile", stage: tourStage(msg.commit), path: msg.path, line: msg.line });
       else if (["refresh", "newObserver", "tour", "tourShown"].includes(msg.type)) api.postMessage(msg);
     },
   };
   const M = window.AdhucModel;
   const P = window.AdhucPast;
+  const T = window.AdhucTrend;
   const app = document.getElementById("app");
   const saved = api.getState() || {};
 
@@ -35,6 +36,7 @@
     match: saved.match || null, // id of a name match
     place: saved.place === undefined ? 0.5 : saved.place,
     legend: false, // the map's key is open
+    dust: false, // in the past, the stars still to come are drawn faintly
     all: false,
     expanded: new Set(),
   };
@@ -147,6 +149,7 @@
     else if (how === "push" && keyOf(next) !== keyOf(before)) stack = [...stack, before].slice(-30);
     const ovBefore = overlayFor();
     Object.assign(ui, patch || {}, { panel });
+    if (panel === "lens") watch(ui.lens);
     persist();
     render();
     if (!map) return;
@@ -167,7 +170,7 @@
 
   function titleOf(p) {
     if (p.panel === "lens") {
-      const ob = state && state.report && state.report.observers.find((o) => o.id === p.lens);
+      const ob = observerOf(p.lens);
       return ob ? ob.title : "観測";
     }
     if (p.panel === "compare") {
@@ -193,6 +196,7 @@
     if (ob.held) return { text: STATUS.held };
     if (ob.status === "error") return { text: STATUS.error };
     if (ob.status === "skipped") return { text: STATUS.skipped };
+    if (ob.status !== "ok") return { text: "" };
     const m = ob.observations.find((o) => o.kind === "metric");
     if (m) return { value: m.value, unit: m.unit, label: m.label };
     const l = ob.observations.find((o) => o.kind === "items" || o.kind === "table");
@@ -216,17 +220,16 @@
     if (!model) return null;
     if (ui.panel === "lens" && ui.lens) {
       const units = new Map();
-      for (const f of model.features.values()) {
-        if (f.family !== "observer" || f.observer !== ui.lens) continue;
-        const values = f.sites.map((s) => (s.item && typeof s.item.value === "number" ? s.item.value : null)).filter((v) => v !== null);
-        const max = values.length ? Math.max(...values.map(Math.abs)) || 1 : 1;
-        for (const s of f.sites) {
-          const e = units.get(s.unit) || { w: 0.3, sev: null };
-          const sev = s.item && s.item.severity;
-          if (sev === "error" || (sev === "warning" && e.sev !== "error") || (sev === "info" && !e.sev)) e.sev = sev;
-          if (s.item && typeof s.item.value === "number") e.w = Math.max(e.w, Math.abs(s.item.value) / max);
-          units.set(s.unit, e);
-        }
+      const largest = new Map(); // of the values that share a list and a name
+      const mine = places().filter((p) => p.ob.id === ui.lens);
+      const group = (p) => `${p.list.label || ""}#${p.item.key || ""}`;
+      for (const p of mine) if (typeof p.item.value === "number") largest.set(group(p), Math.max(largest.get(group(p)) || 0, Math.abs(p.item.value)));
+      for (const p of mine) {
+        const e = units.get(p.unit) || { w: 0.3, sev: null };
+        const sev = p.item.severity;
+        if (sev === "error" || (sev === "warning" && e.sev !== "error") || (sev === "info" && !e.sev)) e.sev = sev;
+        if (typeof p.item.value === "number") e.w = Math.max(e.w, Math.abs(p.item.value) / (largest.get(group(p)) || 1));
+        units.set(p.unit, e);
       }
       return { kind: "lens", units };
     }
@@ -272,6 +275,21 @@
     return ui.panel === "changes" ? changedOverlay() : null;
   }
 
+  // Where the items of all observers are: what the map lights, and what it
+  // says of a star.
+  let placed = { of: null, list: [] };
+  function places() {
+    const observers = state.report.observers;
+    if (placed.of !== observers || placed.model !== model) {
+      placed = { of: observers, model, list: [] };
+      for (const ob of observers)
+        if (ob.status === "ok" && !ob.held)
+          for (const list of ob.observations)
+            if (list.kind === "items") for (const item of list.items) if (item.path && model.files.has(item.path)) placed.list.push({ unit: M.unitAt(model, item.path, item.line), ob, list, item });
+    }
+    return placed.list;
+  }
+
   // What changed, with the rest stepping back.
   function changedOverlay() {
     const marks = marksFor();
@@ -297,11 +315,7 @@
     return any >= c.sites.length / 2 ? !s.cells[col] : !!s.cells[col];
   }
 
-  let neighbourCache = null;
-  function mapNeighbours(u) {
-    if (!neighbourCache || neighbourCache.model !== model) neighbourCache = { model, data: M.neighbours(model, { k: 6, min: 0.2 }) };
-    return neighbourCache.data.near[u.index] || [];
-  }
+  const mapNeighbours = (u) => map.near(u.index).filter((x) => x.s >= 0.2);
 
   // Comparisons are kept per model, so the saved views and the
   // open comparison are counted once per report, not on every render.
@@ -325,7 +339,7 @@
   ];
 
   function findsView() {
-    const noStructure = !model || !model.stmts.length;
+    const noStructure = !model || !model.units.some((u) => u.count);
     const kinds = KINDS.map((k) => Object.assign({ list: found.filter((d) => d.type === k.type) }, k))
       .filter((k) => k.list.length)
       .sort((a, b) => found.indexOf(a.list[0]) - found.indexOf(b.list[0]));
@@ -417,7 +431,7 @@
     };
     const gone = (f) => {
       const u = diff.gone.find((x) => x.id === f.id) || nameOfId(f.id);
-      return [u.path, link(u.stmts ? M.unitLabel(u) : u.name, u.line ? where(u.path, u.line) : u.path, () => openFile(u.path, u.line, base))];
+      return [u.path, link(u.kind ? M.unitLabel(u) : u.name, u.line ? where(u.path, u.line) : u.path, () => openFile(u.path, u.line, base))];
     };
     const section = (cls, name, n, files, functions, commit) => {
       if (!n) return null;
@@ -734,7 +748,8 @@
   }
 
   function unitView(u) {
-    const feats = [...u.feats.keys()].map((id) => model.features.get(id));
+    // While it plays, only what is known without counting through the code.
+    const feats = playing ? [] : [...u.feats.keys()].map((id) => model.features.get(id));
     const said = feats.filter((f) => f.family === "observer");
     const own = feats.filter((f) => f.family !== "observer").sort((a, b) => a.sites.length - b.sites.length || (a.id < b.id ? -1 : 1));
     const near = mapNeighbours(u);
@@ -751,9 +766,9 @@
         "div",
         { class: "metrics" },
         lines ? metricView({ label: "行", value: lines }) : null,
-        metricView({ label: u.kind === "file" ? "最上位の文" : "文", value: u.stmts.length }),
-        u.stmts.length ? metricView({ label: "入れ子の深さ", value: u.depth }) : null,
-        u.stmts.length ? metricView({ label: "分岐・繰り返し", value: u.branches }) : null,
+        metricView({ label: u.kind === "file" ? "最上位の文" : "文", value: u.count }),
+        u.count ? metricView({ label: "入れ子の深さ", value: u.depth }) : null,
+        u.count ? metricView({ label: "分岐・繰り返し", value: u.branches }) : null,
       ),
       u.kind === "file" && !model.files.get(u.path).syntax ? h("p", { class: "note" }, "このファイルは TypeScript / JavaScript ではないため、中の関数までは読んでいません。観測の結果はファイル単位です。") : null,
       h("h4", { class: "sub" }, "星図でこの位置にある理由"),
@@ -812,7 +827,7 @@
   function pairView() {
     const a = unitOf(ui.pair[0]), b = unitOf(ui.pair[1]);
     if (!a || !b) return h("article", { class: "details" }, backButton(), h("p", { class: "empty" }, at ? "この時点のコードには、どちらかの関数がありません。" : "この関数は、今のコードには見当たりません。"));
-    const { w } = M.weights(model);
+    const w = M.weights(model);
     const s = M.likeness(a, b, w);
     const sort = (list) => list.map((id) => model.features.get(id)).sort((x, y) => x.sites.length - y.sites.length);
     const shared = sort([...a.feats.keys()].filter((id) => b.feats.has(id)));
@@ -824,7 +839,7 @@
         { class: "pair-side" },
         h("button", { class: "link strong", onclick: () => go("unit", { unit: u.id }) }, M.unitLabel(u)),
         h("div", { class: "item-where" }, where(u.path, u.line), " · ", h("button", { class: "link", onclick: () => openFile(u.path, u.line) }, "開く")),
-        h("div", { class: "meta" }, `${u.stmts.length} 文 · 入れ子 ${u.depth}`),
+        h("div", { class: "meta" }, `${u.count} 文 · 入れ子 ${u.depth}`),
         list.length ? h("div", { class: "chips" }, list.slice(0, 24).map((f) => chip(f))) : h("p", { class: "empty" }, "なし（使っている要素は、すべてもう片方にもあります）"),
       );
     return h(
@@ -850,8 +865,15 @@
   }
   const visible = (key, list, limit) => (ui.expanded.has(key) ? list : list.slice(0, limit));
 
-  function metricView(o, delta) {
-    return h("div", { class: "metric" }, h("div", { class: "metric-label" }, o.label || ""), h("div", { class: "metric-value" }, fmt(o.value), o.unit ? h("span", { class: "unit" }, o.unit) : null, delta ? h("span", { class: "delta", title: "前回から" }, signed(delta)) : null));
+  function metricView(o, delta, key) {
+    return h("div", { class: "metric" }, h("div", { class: "metric-label" }, o.label || ""), h("div", { class: "metric-value" }, followable(key, [fmt(o.value), o.unit ? h("span", { class: "unit" }, o.unit) : null]), delta ? h("span", { class: "delta", title: sinceWord() }, signed(delta)) : null));
+  }
+
+  // followable: a number the graph under the map can show through time.
+  function followable(key, content) {
+    if (!key || !watched || !hist.commits.length) return content;
+    const on = key === watchedValue().key;
+    return h("button", { class: "follow" + (on ? " on" : ""), title: on ? "下のグラフに、この数の推移を表示しています" : "下のグラフに、この数の推移を表示します", "aria-pressed": on ? "true" : "false", onclick: () => ((watched.key = key), render()) }, content);
   }
 
   function itemsView(ob, o, key, li) {
@@ -862,8 +884,7 @@
     const change = diff && diff.observers.find((x) => x.id === ob.id && x.kind === "value");
     const fresh = new Set(((change && change.lists.find((l) => l.label === (o.label || String(li)))) || {}).added || []);
     const rows = visible(key, o.items, 12).map((it) => {
-      const place = model && it.path && it.line ? M.locate(model, it.path, it.line) : null;
-      const u = place && model.units[place.unit];
+      const u = model && it.path && it.line ? model.units[M.unitAt(model, it.path, it.line)] : null;
       const isFresh = fresh.size && fresh.has(M.itemId(it));
       return h(
         "li",
@@ -878,7 +899,7 @@
         valued ? h("div", { class: "item-bar" }, fill(it.value / max), h("span", { class: "item-value" }, fmt(it.value))) : null,
       );
     });
-    const pivotable = model && model.features.has(fid) && model.features.get(fid).sites.some((s) => s.stmt >= 0);
+    const pivotable = model && !playing && model.features.has(fid) && model.features.get(fid).sites.some((s) => s.stmt >= 0);
     return h(
       "section",
       { class: "list" },
@@ -886,7 +907,7 @@
         "header",
         {},
         h("h3", {}, o.label || "項目"),
-        h("span", { class: "meta" }, `${o.items.length.toLocaleString()} 件${valued && o.unit ? ` · 数値の単位：${o.unit}` : ""}`),
+        h("span", { class: "meta" }, followable(`items:${o.label || ""}`, `${o.items.length.toLocaleString()} 件`), valued && o.unit ? ` · 数値の単位：${o.unit}` : ""),
         pivotable && !keyed ? h("button", { class: "chip", title: "この項目が現れる場所を、周りの書き方で比べます", onclick: () => go("compare", { pivot: fid, column: null }) }, "場所を比べる") : null,
       ),
       o.items.length ? h("ul", { class: "items" }, rows) : h("p", { class: "empty" }, "該当なし（0 件）"),
@@ -920,19 +941,33 @@
     const change = diff && diff.observers.find((x) => x.id === ob.id);
     if (change) body.push(h("p", { class: "note fresh" }, "前回から：" + (change.kind === "new" ? "新しく加わった観測です" : observerChange(change).replace(`${ob.title}：`, ""))));
     if (ob.held) body.push(h("p", { class: "note" }, "前回、時間またはメモリの上限を超えたため自動実行を止めています。観測プログラムを直すか、星図の「凡例と表示」から今のコードを読み直すと、もう一度試せます。"));
-    if (ob.status === "error") body.push(h("p", { class: "note" }, "観測の実行中にエラーが起きました。"), h("pre", { class: "error" }, ob.error));
-    if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
+    if (ob.status === "waiting") body.push(h("p", { class: "empty" }, playing ? "この時点の数は、まだ届いていません。" : "この時点のコードで数えています…"));
+    if (ob.status === "stopped") body.push(h("p", { class: "note" }, `この時点の数は、まだありません（${ob.error}）。`));
+    if (ob.status === "error") body.push(h("p", { class: "note" }, at ? "この時点のコードでは、数えられませんでした。ほかの時点の数には影響しません。" : "観測の実行中にエラーが起きました。"), h("pre", { class: "error" }, ob.error));
+    if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, at ? `この時点のコードには対象がありませんでした（理由：${ob.reason}）。0 件とは別のものです。` : `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
     if (ob.status === "ok") {
-      const metrics = ob.observations.filter((o) => o.kind === "metric").map((o) => metricView(o, change && change.metric && o === ob.observations.find((x) => x.kind === "metric") ? change.metric.to - change.metric.from : null));
+      const keys = T.valuesOf(ob.observations);
+      const keyFor = (o) => (keys.find((k) => k.of === "metric" && k.label === (o.label || "") && k.value === o.value) || {}).key;
+      const before = (key) => {
+        const was = at && base && key ? trend.point(base, key) : null;
+        return was && was.v !== undefined ? was.v : undefined;
+      };
+      const metrics = ob.observations
+        .filter((o) => o.kind === "metric")
+        .map((o) => {
+          const key = keyFor(o);
+          const was = before(key);
+          return metricView(o, was !== undefined ? o.value - was : change && change.metric && o === ob.observations.find((x) => x.kind === "metric") ? change.metric.to - change.metric.from : null, key);
+        });
       if (metrics.length) body.push(h("div", { class: "metrics" }, metrics));
-      const keyedFeatures = model ? [...model.features.values()].filter((f) => f.family === "observer" && f.observer === ob.id && f.key && f.sites.some((s) => s.stmt >= 0)) : [];
+      const keyedFeatures = model && !playing && ob.observations.some((o) => o.kind === "items" && o.items.some((it) => it.key)) ? [...model.features.values()].filter((f) => f.family === "observer" && f.observer === ob.id && f.key && f.sites.some((s) => s.stmt >= 0)) : [];
       ob.observations.forEach((o, i) => {
         const key = `${ob.id}/${i}`;
         if (o.kind === "items") body.push(itemsView(ob, o, key, i));
         else if (o.kind === "table") body.push(tableView(o, key));
         else if (o.kind !== "metric") body.push(rawView(o));
       });
-      const met = model ? M.matches(model).filter((d) => d.columns.some((c) => c.observer === ob.id)) : [];
+      const met = model && !at ? M.matches(model).filter((d) => d.columns.some((c) => c.observer === ob.id)) : [];
       for (const d of met) {
         body.push(
           h("h4", { class: "sub" }, "名前で照らし合わせている観測"),
@@ -948,13 +983,14 @@
     const lead = cut >= 0 && cut < desc.length - 1 ? desc.slice(0, cut + 1) : desc;
     const rest = lead.length < desc.length ? desc.slice(lead.length).trim() : "";
     const cov = ob.coverage;
-    const facts = [cov ? `一覧で確認したファイル ${cov.listed.toLocaleString()} · 中身まで読んだファイル ${cov.read.toLocaleString()}` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
+    const facts = ob.durationMs === undefined ? [] : [cov ? `一覧で確認したファイル ${cov.listed.toLocaleString()} · 中身まで読んだファイル ${cov.read.toLocaleString()}` : null, `${ob.durationMs} ms`, ob.peakMemoryMB ? `${ob.peakMemoryMB} MB` : null].filter(Boolean);
     return h(
       "article",
       { class: "details" },
       backButton(),
       h("header", {}, h("h2", {}, ob.title), h("span", { class: `badge ${ob.source}` }, SOURCE[ob.source] || ob.source)),
       lead ? h("p", { class: "desc" }, lead) : null,
+      at && !tour && ob.status === "ok" ? h("p", { class: "facts" }, "この時点のコードを、今の観測プログラムで数えた結果です。") : null,
       body,
       h(
         "details",
@@ -1006,32 +1042,25 @@
 
   function observersView(report) {
     const views = (state.views || []).map((v) => {
-      const c = model && model.features.has(v.compare) ? compareOf(v.compare, false) : null;
+      const c = model && !playing && model.features.has(v.compare) ? compareOf(v.compare, false) : null;
       const ch = diff && diff.views.find((x) => x.compare === v.compare);
       return tile(
         "view",
         () => go("compare", { pivot: v.compare, column: null }),
         `保存した見方：${v.title}（クリックで比較を開く）`,
         v.title,
-        c ? [fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, `・形 ${c.groups.length} 通り`)] : h("span", { class: "tile-state" }, at ? "この時点にはない" : "見当たらない"),
+        c ? [fmt(c.sites.length), h("span", { class: "unit" }, "か所"), h("span", { class: "tile-state" }, `・形 ${c.groups.length} 通り`)] : h("span", { class: "tile-state" }, playing ? "" : at ? "この時点にはない" : "見当たらない"),
         ch ? (ch.to.n !== ch.from.n ? signed(ch.to.n - ch.from.n) : "形が変化") : null,
       );
     });
     const kept = views.length ? [h("h4", { class: "sub" }, "保存した見方"), h("div", { class: "tiles" }, views)] : null;
-    if (at)
-      return h(
-        "article",
-        { class: "details" },
-        h("p", { class: "lead" }, "観測が見ているのは、今のコードだけです。"),
-        h("div", { class: "actions" }, h("button", { class: "secondary", onclick: () => travel(null) }, "今に戻って観測を見る")),
-        kept,
-      );
     const obs = order(report.observers).map((ob) => {
-      const hl = headline(ob);
+      const said = at && !ob.held ? saidHere(ob) || { status: "ok", observations: [] } : ob;
+      const hl = headline(said);
       const d = headlineChange(ob);
       const added = diff && diff.observers.some((x) => x.id === ob.id && x.kind === "new");
       return tile(
-        `${ob.status}${ob.held ? " held" : ""}${added ? " new" : ""}`,
+        `${said.status}${ob.held ? " held" : ""}${added ? " new" : ""}${watched && watched.id === ob.id ? " on" : ""}`,
         () => go("lens", { lens: ob.id }),
         ob.description || ob.title,
         ob.title,
@@ -1041,13 +1070,13 @@
     });
     const n = (report.pending || []).length;
     const trusted = !state.project || state.project.trusted;
-    if (n) obs.push(tile("pending", () => go("project"), "このリポジトリに含まれる観測です。クリックして確認・許可できます", trusted ? "許可待ちの観測" : "実行しない観測（制限モード）", [fmt(n), h("span", { class: "unit" }, "個")]));
+    if (n) obs.push(tile("pending", () => (travel(null), go("project")), "このリポジトリに含まれる観測です。クリックして確認・許可できます", trusted ? "許可待ちの観測" : "実行しない観測（制限モード）", [fmt(n), h("span", { class: "unit" }, "個")]));
     return h(
       "article",
       { class: "details" },
-      h("p", { class: "desc" }, "コードが変わるたびに数え直しています。押すと、星図のどこにあるかが光ります。"),
+      h("p", { class: "desc" }, at ? "押すと、この時点のコードを今の観測プログラムで数え、推移を下のグラフに出します。" : "コードが変わるたびに数え直しています。押すと、星図のどこにあるかが光り、これまでの推移が下のグラフに出ます。"),
       h("div", { class: "tiles" }, obs),
-      h("div", { class: "invite" }, h("button", { onclick: () => vscode.postMessage({ type: "newObserver" }) }, "＋ 観測を足す"), h("span", {}, "見たいことを書くと、AI エージェントへの依頼文ができます。")),
+      at ? null : h("div", { class: "invite" }, h("button", { onclick: () => vscode.postMessage({ type: "newObserver" }) }, "＋ 観測を足す"), h("span", {}, "見たいことを書くと、AI エージェントへの依頼文ができます。")),
       kept,
     );
   }
@@ -1066,18 +1095,18 @@
       const parsed = model.files.get(u.path).syntax;
       rows.push(h("div", { class: "tip-meta" }, parsed ? `ファイル · ${u.path} · 関数 ${model.files.get(u.path).fns.length} 個` : `ファイル（中の関数は読んでいません）· ${u.path}`));
     } else {
-      rows.push(h("div", { class: "tip-meta" }, `${KIND[u.kind] || u.kind} · ${where(u.path, u.line)} · ${u.stmts.length} 文${u.depth > 1 ? ` · 入れ子 ${u.depth}` : ""}`));
+      rows.push(h("div", { class: "tip-meta" }, `${KIND[u.kind] || u.kind} · ${where(u.path, u.line)} · ${u.count} 文${u.depth > 1 ? ` · 入れ子 ${u.depth}` : ""}`));
       const near = mapNeighbours(u);
       rows.push(h("div", { class: "tip-why" }, ui.place < 0.5 ? `${where(u.path)} の関数${near.length ? ` · 似た関数 ${near.length} 個` : ""}` : near.length ? `書き方の似た関数 ${near.length} 個と線で結ばれています` : `似た関数がないため ${where(u.path)} の近くに留まっています`));
       const ch = unitChange(u);
       if (ch) rows.push(h("div", { class: "tip-why fresh" }, ch));
     }
-    const said = gone ? [] : [...u.feats.keys()].map((id) => model.features.get(id)).filter((f) => f.family === "observer");
-    for (const f of said.slice(0, 4)) {
-      const mine = f.sites.filter((s) => s.unit === u.index && s.item);
-      const first = mine[0] && mine[0].item;
-      const value = first && typeof first.value === "number" ? ` ${fmt(first.value)}${f.unit ? " " + f.unit : ""}` : "";
-      rows.push(h("div", { class: "tip-row" + (f.observer === ui.lens ? " on" : "") }, h("span", { class: "tip-lens" }, f.listLabel || f.title), h("span", {}, first ? (mine.length > 1 ? `${mine.length} 件 — ${first.label}${value} ほか` : `${first.label}${value}`) : M.featureLabel(f))));
+    const said = new Map(); // list -> what it has on this star
+    if (!gone) for (const p of places()) if (p.unit === u.index) said.set(p.list, [...(said.get(p.list) || []), p]);
+    for (const mine of [...said.values()].slice(0, 4)) {
+      const { ob, list, item } = mine[0];
+      const value = typeof item.value === "number" ? ` ${fmt(item.value)}${list.unit ? " " + list.unit : ""}` : "";
+      rows.push(h("div", { class: "tip-row" + (ob.id === ui.lens ? " on" : "") }, h("span", { class: "tip-lens" }, list.label || ob.title), h("span", {}, mine.length > 1 ? `${mine.length} 件 — ${item.label}${value} ほか` : `${item.label}${value}`)));
     }
     tip.replaceChildren(...rows);
     tip.style.display = "block";
@@ -1104,6 +1133,8 @@
     };
     slider.addEventListener("input", onPlace);
     slider.addEventListener("change", onPlace); // assistive technology sets the value without input events
+    const dust = h("input", { type: "checkbox", onchange: () => setDust(dust.checked, true) });
+    dust.checked = ui.dust;
     legendEl.append(
       h(
         "div",
@@ -1119,15 +1150,21 @@
           row(ring("added"), "追加"),
           row(ring("changed"), "変更"),
           row(ring("removed"), "削除"),
-          row("·", "過去を見ているとき：このあと生まれる星"),
         ),
         h("p", { class: "legend-keys" }, "星を押すと詳しく見られ、ダブルクリックでコードが開きます。ホイールで拡大、ドラッグで移動。"),
         h("div", { class: "placer" }, h("span", {}, "書かれた場所"), slider, h("span", {}, "書き方の近さ")),
         at ? h("p", { class: "caption" }, "並べ方は、今のコードに戻ると変えられます。") : null,
+        h("label", { class: "check" }, dust, "過去では、後から生まれる星も薄く表示する"),
         scale(state.report),
         at || tour ? null : h("button", { class: "link", title: "ふだんはファイルの保存で自動的に読み直します", onclick: () => vscode.postMessage({ type: "refresh" }) }, "今のコードを読み直す"),
       ),
     );
+  }
+
+  function setDust(on, chosen) {
+    ui.dust = on;
+    if (map) map.setDust(on);
+    if (chosen) vscode.postMessage({ type: "setting", dust: on });
   }
 
   // ---- time ------------------------------------------------------------------------
@@ -1138,6 +1175,8 @@
   // seen, so "since you last looked" stays about the present.
 
   let hist = P.create((msg) => api.postMessage(msg));
+  let trend = T.create((msg) => api.postMessage(msg));
+  let watched = null; // { id, key }: the observer the graph shows through time, and which of its numbers (null: the first)
   let at = null; // the commit shown; null is the present
   let base = null; // the commit it is compared with; null before the first one
   let want = null; // { id, from }: the commit on its way
@@ -1150,6 +1189,7 @@
   const PLAY_STEP_MS = [380, 1100]; // a step not being shorter or longer than this;
   const PLAY_MAX_MS = 80000; // a history that does not fit in this skips commits
   const PLAY_AHEAD = 24; // commits read ahead while playing
+  const REST_MS = 60000; // back in the present for this long, the past is let go
 
   // The commits around i, the nearest first: where the user is likely to go.
   // They are read again only when the nearest ones run out.
@@ -1185,23 +1225,28 @@
   }
 
   function enter(id, from) {
+    clearTimeout(resting);
     if (!present) present = { state, model, found, counting, diff, snap, baseline, queue: [], left: null };
     want = null;
     at = id;
     base = from;
     const report = hist.report(id);
     state = Object.assign({}, present.state, { report, error: undefined, running: false });
-    model = M.build(report);
+    model = hist.model(report);
     diff = hist.diff(from, id);
     found = [];
     counting = true;
     // What only the present has closes, and is open again on return.
-    if (["lens", "project", "match"].includes(ui.panel)) {
+    if (["project", "match"].includes(ui.panel)) {
       present.left = Object.assign(here(), { tab: ui.tab });
       ui.panel = ui.tab;
     }
     showTip(null);
     map.setModel(model, { place: ui.place, past: { gone: diff.gone, changed: diff.functions.changed.map((f) => f.id) } });
+    hear();
+    const i = hist.indexOf(id);
+    const next = (k) => (playing ? k * playing.stride : (k % 2 ? 1 : -1) * Math.ceil(k / 2));
+    trend.need(Array.from({ length: 9 }, (_, k) => hist.ids[i + next(k)]).filter(Boolean));
     render();
   }
 
@@ -1217,6 +1262,89 @@
     shownAt = Date.now();
     replay(p.queue);
     render();
+    resting = setTimeout(() => hist.forget(), REST_MS);
+  }
+  let resting = 0;
+
+  // ---- today's observers on the past ---------------------------------------------
+  //
+  // Opening an observer has it counted through the history (trend.js), and the
+  // graph under the map shows its numbers from then on, whatever the user does
+  // next, until they close it. Nothing is counted for anyone who opened none.
+
+  const today = () => (present ? present.state : state).report;
+  const observerOf = (id) => (state && today() ? today().observers.find((o) => o.id === id) : undefined);
+
+  function watch(id) {
+    if (!watched || watched.id !== id) watched = { id, key: null };
+    syncWatch();
+  }
+
+  function unwatch() {
+    watched = null;
+    syncWatch();
+    if (ui.panel === "lens") back();
+    else render();
+  }
+
+  // syncWatch is called when the history, the observers, or the choice changed.
+  function syncWatch() {
+    const ob = watched && observerOf(watched.id);
+    if (!ob) watched = null;
+    trend.follow(ob && !ob.held && hist.commits.length ? ob : null, hist.ids, at || hist.ids[hist.ids.length - 1]);
+    hear();
+    if (at) trend.need([at]);
+  }
+
+  // hear puts what the observer says about the commit shown into its report,
+  // when that has come: from there on it is read like one of the present.
+  function hear() {
+    const ob = at && watched && observerOf(watched.id);
+    const said = ob && trend.result(at);
+    if (said) model.say([...state.report.observers.filter((o) => o.id !== ob.id), Object.assign({}, ob, { coverage: null, tooLarge: null, unparsed: null, logs: null, reason: "", error: "", peakMemoryMB: 0 }, said, { id: ob.id, source: ob.source, path: ob.path, held: false })]);
+  }
+
+  const saidHere = (ob) => state.report.observers.find((o) => o.id === ob.id);
+  function lensAt(ob) {
+    if (!at || saidHere(ob)) return saidHere(ob) || ob;
+    const { stopped } = trend.count();
+    return { id: ob.id, source: ob.source, path: ob.path, title: ob.title, description: ob.description, held: ob.held, status: ob.held ? "held" : stopped ? "stopped" : "waiting", error: stopped, observations: [] };
+  }
+
+  // The numbers of the watched observer, those of today first, and the one shown.
+  function watchedValue() {
+    const ob = observerOf(watched.id);
+    const all = [...(ob.status === "ok" ? T.valuesOf(ob.observations) : []), ...trend.values()];
+    return all.find((v) => v.key === watched.key) || all.find((v) => v.of === "metric") || all[0] || { key: "", label: "", of: "" };
+  }
+
+  let linesGraph = { of: null };
+  function graph() {
+    const n = hist.commits.length;
+    const ob = watched && n && observerOf(watched.id);
+    if (!ob) {
+      const lines = hist.lines;
+      if (!lines) return null;
+      if (linesGraph.of !== lines)
+        linesGraph = {
+          of: lines,
+          name: "全体の行数",
+          label: "",
+          unit: "行",
+          note: "その時点のテキストファイルすべての行数です（コードのほか、文書や設定も含みます。package-lock.json などのロックファイルは除きます）",
+          state: "",
+          points: [...lines.map((v, i) => ({ i, v })), { i: n, v: lines[n - 1], note: "　未コミットの変更は含みません" }],
+        };
+      return linesGraph;
+    }
+    const v = watchedValue();
+    const c = trend.count();
+    const now = ob.held ? { gap: "error", text: "上限を超えたため一時停止中" } : ob.status === "ok" ? T.valuesOf(ob.observations).find((x) => x.key === v.key) : { gap: ob.status, text: ob.reason || ob.error };
+    const points = c.commits.map((id) => Object.assign({ i: hist.indexOf(id) }, trend.point(id, v.key))).filter((q) => q.i >= 0).sort((a, b) => a.i - b.i);
+    points.push({ i: n, v: now && now.value, more: now && now.more, gap: now ? now.gap : "absent", text: now && now.text });
+    const failed = points.filter((q) => q.gap === "error").length;
+    const states = [c.running ? (c.done < c.of ? `数えています… ${fmt(c.done)} / ${fmt(c.of)} コミット` : "この時点を数えています…") : c.stopped ? `数えるのを中断しました（${c.stopped}）` : c.all ? "" : `全 ${fmt(n)} コミットから ${fmt(c.of)} 点を選んで表示`, failed ? `数えられなかった時点が ${fmt(failed)} 件` : ""];
+    return { name: ob.title, label: v.of === "items" ? `${v.label || "項目"}の件数` : v.label === ob.title ? "" : v.label, unit: v.unit || (v.of === "items" ? "件" : ""), note: "今の観測プログラムで、それぞれの時点のコードを数えたものです。押すと観測を開きます", state: states.filter(Boolean).join(" · "), closes: true, points };
   }
 
   // replay takes in what arrived while the present was aside: of the
@@ -1301,7 +1429,7 @@
   function syncTime(history) {
     if (!timeline) return;
     const now = tour || !uncommitted ? "" : `未コミット ${fmt(uncommitted)} ファイル`;
-    timeline.update({ hist, at, want: want && want.id, playing: !!playing, nowWord: nowWord(), now }, history);
+    timeline.update({ hist, at, want: want && want.id, playing: !!playing, nowWord: nowWord(), now, graph: graph() }, history);
     momentView();
   }
 
@@ -1374,7 +1502,7 @@
         const m = ob && ob.status === "ok" ? ob.observations.find((o) => o.kind === "metric") : null;
         return [
           `「保存している場所をいつでも見たい」と頼むと、AI が小さな観測プログラムを書き、「観測」に加わりました${m ? `（${m.value} ${m.unit}）` : ""}。その場所のある関数が、星図で光ります。`,
-          "足した観測は残り、コードが変わるたびに数え直されます。",
+          "足した観測は残り、コードが変わるたびに数え直されます。足す前のコードもさかのぼって数えるので、下のグラフでこれまでの推移も分かります。",
         ];
       },
     },
@@ -1414,13 +1542,15 @@
       step: -1,
       scrolled: -1,
       queue: [],
-      real: { state, model, found, counting, diff, snap, baseline, hist, here: here(), tab: ui.tab, place: ui.place, stack, expanded: ui.expanded },
+      real: { state, model, found, counting, diff, snap, baseline, hist, trend, watched, here: here(), tab: ui.tab, place: ui.place, stack, expanded: ui.expanded },
     };
     // The sample's present is its last stage; the ones before are its history.
     hist = P.fixed(
       data.stages.slice(0, last).map((s, i) => ({ id: "tour:" + i, time: 0, label: `依頼 ${i + 1}`, subject: s.request })),
       data.stages.map((s) => s.report),
     );
+    trend = T.fixed(hist.commits, data.stages.map((s) => s.report));
+    watched = null;
     state = { type: "state", running: false, generation: -1, report: data.stages[last].report, views: [], project: { permission: "allowed", trusted: true } };
     model = models[last];
     found = finds[last];
@@ -1443,6 +1573,7 @@
     tour.step = k;
     ui.expanded = new Set();
     ui.all = false;
+    watched = null;
     travel(s.at === null ? null : hist.commits[s.at].id);
     const p = s.panel ? s.panel() : { panel: "history" };
     ui.tab = p.tab || p.panel;
@@ -1458,7 +1589,7 @@
     const r = tour.real;
     const queue = tour.queue;
     tour = null;
-    ({ state, model, found, counting, diff, snap, baseline, hist, stack } = r);
+    ({ state, model, found, counting, diff, snap, baseline, hist, trend, watched, stack } = r);
     Object.assign(ui, r.here, { tab: r.tab, place: r.place, expanded: r.expanded, all: false });
     map.reset();
     // The user's own map takes shape in front of them.
@@ -1519,7 +1650,7 @@
       legendEl = h("div", { class: "legend" });
       momentEl = h("div", { class: "moment" });
       mapHost.append(canvas, legendEl, tip);
-      timeline = window.AdhucTimeline.create(h, { pick: (id) => travel(id), play, step });
+      timeline = window.AdhucTimeline.create(h, { pick: (id) => travel(id), play, step, open: () => watched && go("lens", { lens: watched.id }), close: unwatch });
       const aside = h("div", { class: "top-aside" }), header = h("header", { class: "top" }, momentEl, aside), banner = h("div", {}), card = h("div", {}), tabs = h("nav", { class: "tabs", role: "tablist" }), body = h("div", { class: "side-body" });
       const main = h("main", { class: "home" }, h("section", { class: "map-area" }, mapHost, timeline.player), h("aside", { class: "side" }, card, tabs, body));
       shell = { header, aside, banner, card, tabs, body, main };
@@ -1539,6 +1670,7 @@
         },
       });
     }
+    map.setDust(ui.dust);
     if (!shell.main.isConnected) app.replaceChildren(shell.header, shell.banner, shell.main);
   }
 
@@ -1554,8 +1686,8 @@
       app.replaceChildren(h("header", { class: "top" }, h("div", { class: "brand" }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "コードを、みせものに。")), h("div", { class: "top-aside" }, aside)), error, h("p", { class: "empty" }, state.running ? "コードを読んでいます…" : "まだコードを読んでいません"));
       return;
     }
-    if (ui.panel === "lens" && !report.observers.some((o) => o.id === ui.lens)) ui.panel = ui.tab;
-    if (ui.panel === "project" && !(report.pending || []).length) ui.panel = ui.tab;
+    if (ui.panel === "lens" && !observerOf(ui.lens)) ui.panel = ui.tab;
+    if (ui.panel === "project" && !(today().pending || []).length) ui.panel = ui.tab;
     if (ui.panel === "unit" && !unitOf(ui.unit) && !at) ui.panel = ui.tab;
 
     ensureShell();
@@ -1563,7 +1695,7 @@
     shell.aside.replaceChildren(...aside);
     shell.banner.replaceChildren(error);
     shell.card.replaceChildren(tour ? tourCard() : "");
-    const counts = { finds: found.length, observers: at ? 0 : report.observers.length };
+    const counts = { finds: found.length, observers: today().observers.length };
     shell.tabs.replaceChildren(
       ...TABS.map(([id, name]) =>
         h(
@@ -1571,7 +1703,7 @@
           { class: "tab" + (ui.tab === id ? " on" : ""), role: "tab", "aria-selected": ui.tab === id ? "true" : "false", onclick: () => go(id, null, "root") },
           name,
           counts[id] ? h("span", { class: "tab-count" }, fmt(counts[id])) : null,
-          id === "observers" && !at && (report.pending || []).length ? h("span", { class: "tab-dot", title: "許可を待っている観測があります" }) : null,
+          id === "observers" && (today().pending || []).length ? h("span", { class: "tab-dot", title: "許可を待っている観測があります" }) : null,
         ),
       ),
     );
@@ -1599,7 +1731,7 @@
   function sideView(report) {
     switch (ui.panel) {
       case "lens":
-        return lensView(report.observers.find((o) => o.id === ui.lens));
+        return lensView(lensAt(observerOf(ui.lens)));
       case "compare":
         return compareView();
       case "unit":
@@ -1609,11 +1741,11 @@
       case "match":
         return matchView();
       case "project":
-        return projectView(report);
+        return projectView(today());
       case "changes":
         return changesView();
       case "observers":
-        return observersView(report);
+        return observersView(today());
       default:
         return findsView();
     }
@@ -1702,16 +1834,21 @@
   // also while the tour shows its sample.
   function receiveTime(msg) {
     const own = tour ? tour.real.hist : hist;
+    if (msg.type === "observed") {
+      const ids = (tour ? tour.real.trend : trend).receive(msg);
+      if (tour) return;
+      if (!at || !ids.includes(at)) return syncTime();
+      hear();
+      return render();
+    }
     if (msg.type === "worktree") uncommitted = msg.uncommitted;
     if (msg.type === "history") own.list(msg.history);
-    if (msg.type === "scales") {
-      own.addScales(msg.scales);
-      own.complete = own.complete || !!msg.done;
-    }
+    if (msg.type === "scales") own.addScales(msg.scales, msg.done, msg.lines);
     if (msg.type === "past") own.receive(msg);
     if (tour) return;
     // The history was rewritten under the user.
     if (msg.type === "history" && ((at && hist.indexOf(at) < 0) || (want && hist.indexOf(want.id) < 0))) travel(null);
+    if (msg.type === "history") syncWatch();
     if (msg.type !== "past") return syncTime(msg.type !== "worktree");
     if (want && (msg.done || [want.id, want.from].every((x) => x === null || hist.ready(x)))) travel(want.id, { from: want.from, playing: !!playing });
   }
@@ -1719,7 +1856,8 @@
   function receive(msg) {
     if (msg.type === "startTour") return requestTour();
     if (msg.type === "tourData") return startTour(msg);
-    if (["history", "scales", "worktree", "past"].includes(msg.type)) return receiveTime(msg);
+    if (msg.type === "settings") return setDust(!!msg.dust);
+    if (["history", "scales", "worktree", "past", "observed"].includes(msg.type)) return receiveTime(msg);
     if (tour && (msg.type === "state" || msg.type === "baseline" || msg.type === "show")) {
       tour.queue.push(msg);
       return;
@@ -1752,6 +1890,8 @@
       ensureShell();
       map.setModel(model, { place: ui.place, animate: formNext });
       formNext = false;
+      if (ui.panel === "lens" && observerOf(ui.lens)) watch(ui.lens);
+      else syncWatch();
       count();
     } else if (viewsChanged) refreshChanges();
     render();

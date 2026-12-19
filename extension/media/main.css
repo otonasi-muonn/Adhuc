@@ -121,6 +121,8 @@ canvas.map { display: block; outline: none; cursor: grab; }
 .legend .legend-keys { margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--border); color: var(--muted); line-height: 1.5; }
 .placer { display: flex; align-items: center; gap: 6px; margin-top: 12px; white-space: nowrap; }
 .placer input.place { flex: 1; min-width: 60px; accent-color: var(--glow); }
+.check { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; line-height: 1.5; cursor: pointer; }
+.check input { margin: 3px 0 0; accent-color: var(--glow); }
 .caption { margin: 2px 0 0; color: var(--muted); font-size: 0.92em; text-align: center; }
 .legend .facts { margin: 10px 0 4px; font-size: 0.92em; }
 
@@ -132,10 +134,24 @@ canvas.map { display: block; outline: none; cursor: grab; }
 .player .icon:hover:not(:disabled) { background: color-mix(in srgb, var(--vscode-foreground) 12%, transparent); }
 /* One width for every label: the track beside it must not move while it is dragged. */
 .player .play { width: 10em; padding: 6px 0; border-radius: 16px; }
-.track-holder { position: relative; flex: 1; min-width: 60px; height: 38px; margin-left: 6px; }
-canvas.track { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; touch-action: none; border-radius: 4px; }
+.track-holder { position: relative; flex: 1; min-width: 60px; height: 56px; margin-left: 6px; }
+canvas.track { position: absolute; left: 0; bottom: 0; width: 100%; height: 38px; cursor: pointer; touch-action: none; border-radius: 4px; }
 canvas.track:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .bubble { position: absolute; bottom: calc(100% + 2px); left: 0; display: none; box-sizing: border-box; max-width: 100%; padding: 3px 8px; border-radius: 4px; background: var(--vscode-editorHoverWidget-background, var(--card)); border: 1px solid var(--vscode-editorHoverWidget-border, var(--border)); font-size: 0.9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; z-index: 3; }
+.bubble > div { overflow: hidden; text-overflow: ellipsis; }
+.bubble-value { color: var(--muted); }
+.bubble-value b { color: var(--glow); font-weight: 600; }
+.cursor { position: absolute; bottom: 5px; width: 1px; height: 31px; display: none; background: var(--vscode-foreground); opacity: 0.35; pointer-events: none; }
+/* What the graph is of, and how much that is at the moment shown. */
+.graph-head { position: absolute; left: 8px; right: 8px; top: 0; height: 17px; display: flex; align-items: baseline; gap: 8px; font-size: 0.88em; line-height: 17px; white-space: nowrap; }
+.graph-head button { display: block; font: inherit; line-height: inherit; }
+.graph-title { flex: 0 1 auto; min-width: 3em; overflow: hidden; text-overflow: ellipsis; }
+.graph-title:disabled { opacity: 1; cursor: help; color: var(--muted); }
+.graph-title:disabled:hover { text-decoration: none; }
+.graph-value { flex: none; color: var(--glow); font-weight: 600; font-variant-numeric: tabular-nums; }
+.graph-value.is-gap { color: var(--muted); font-weight: normal; }
+.graph-state { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.graph-head .graph-close { flex: none; margin-left: -6px; padding: 0 4px; color: var(--muted); }
 
 /* ---- the history: a line of time, a star for each commit ---- */
 .timeline { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
@@ -203,6 +219,10 @@ p.skipped { margin: 12px 0; color: var(--muted); }
 .metric-label { color: var(--muted); font-size: 0.85em; }
 .metric-value { font-size: 1.9em; font-weight: 600; font-variant-numeric: tabular-nums; }
 .unit { font-size: 0.5em; font-weight: normal; color: var(--muted); margin-left: 4px; }
+/* A number the graph can show through time: gold (the graph's colour) while it does. */
+button.follow { padding: 0; color: inherit; background: none; font-weight: inherit; border-bottom: 2px solid transparent; border-radius: 0; }
+button.follow:hover { background: none; border-bottom-color: color-mix(in srgb, var(--glow) 50%, transparent); }
+button.follow.on { border-bottom-color: var(--glow); }
 .metric-value .delta { font-size: 0.45em; font-weight: normal; margin-left: 8px; padding: 1px 5px; border-radius: 4px; color: var(--glow); border: 1px solid currentColor; }
 
 .list { margin-top: 18px; }
@@ -325,6 +345,7 @@ pre.banner { padding: 8px; border: 1px solid var(--vscode-inputValidation-errorB
 h4.sub + .tiles { margin-top: 0; }
 .tile { position: relative; min-width: 0; min-height: 68px; padding: 8px 10px; display: flex; flex-direction: column; justify-content: space-between; text-align: left; color: var(--vscode-foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
 .tile:hover { background: var(--card); border-color: var(--glow); }
+.tile.on { border-color: var(--glow); } /* the one the graph under the map shows */
 .tile-title { font-size: 0.88em; color: var(--muted); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .tile:has(.tile-delta) .tile-title { padding-right: 34px; }
 .tile-value { font-size: 1.4em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

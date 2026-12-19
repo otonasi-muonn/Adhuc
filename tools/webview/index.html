@@ -8,7 +8,7 @@
     open http://127.0.0.1:8765/tools/webview/
 
   ?light=1 uses light theme colours; ?views=<JSON array> fakes saved views;
-  ?tour=1 starts the tour (tour.json, from tools/webview/tour.js);
+  ?dust=1 shows the stars of today in the past; ?tour=1 starts the tour (tour.json, from tools/webview/tour.js);
   ?report=<file> shows a saved report instead of the project's; ?baseline=
   <snapshot.json> is what the user "last looked at" (see snapshot.js).
   Messages the webview sends are logged to the console ("[post] ...").
@@ -45,7 +45,7 @@ body { background: var(--vscode-editor-background); }
   if (params.get("light")) document.body.className = "vscode-light";
   let saved = JSON.parse(sessionStorage.getItem("adhuc-state") || "null");
   window.posted = [];
-  let reading = null;
+  let reading = null, watching = null;
   async function lines(url, opts, onLine, onEnd) {
     try {
       const reader = (await fetch(url, opts)).body.pipeThrough(new TextDecoderStream()).getReader();
@@ -80,10 +80,18 @@ body { background: var(--vscode-editor-background); }
         const request = msg.request;
         lines("/past?at=" + msg.commits.join(","), { method: "POST", body: msg.have.join("\n"), signal: reading.signal }, (line) => window.postMessage({ type: "past", request, line }, "*"), () => window.postMessage({ type: "past", request, done: true }, "*"));
       }
+      if (msg.type === "observe" && !msg.want) {
+        if (watching) watching.abort();
+        watching = new AbortController();
+        const request = msg.request;
+        if (msg.observer) lines("/observed?observe=" + encodeURIComponent(msg.observer), { method: "POST", body: msg.commits.join("\n") + "\n\n", signal: watching.signal }, (line) => window.postMessage({ type: "observed", request, lines: [line] }, "*"), () => window.postMessage({ type: "observed", request, lines: [], done: true }, "*"));
+      }
       if (msg.type === "ready") {
+        window.postMessage({ type: "settings", dust: !!params.get("dust") }, "*");
         fetch(params.get("report") || "/report")
           .then((r) => r.json())
           .then((report) => {
+            for (const ob of report.observers) ob.method = "";
             const views = JSON.parse(params.get("views") || "[]");
             window.postMessage({ type: "state", running: false, generation: 1, report, project: { permission: "allowed", trusted: true }, views }, "*");
           });
@@ -92,7 +100,7 @@ body { background: var(--vscode-editor-background); }
         lines("/history", {}, (line, i) => {
           const data = JSON.parse(line);
           if (i === 0) window.postMessage({ type: "history", history: data }, "*");
-          else window.postMessage({ type: "scales", scales: [data] }, "*");
+          else window.postMessage({ type: "scales", scales: data.id ? [data] : [], lines: data.lines }, "*");
         }, () => window.postMessage({ type: "scales", scales: [], done: true }, "*"));
         lines("/worktree", {}, (line) => window.postMessage(Object.assign({ type: "worktree" }, JSON.parse(line)), "*"));
         if (params.get("tour")) window.postMessage({ type: "startTour" }, "*");
@@ -104,6 +112,7 @@ body { background: var(--vscode-editor-background); }
 <script src="../../extension/media/sim.js"></script>
 <script src="../../extension/media/map.js"></script>
 <script src="../../extension/media/past.js"></script>
+<script src="../../extension/media/trend.js"></script>
 <script src="../../extension/media/timeline.js"></script>
 <script src="../../extension/media/main.js"></script>
 </body>

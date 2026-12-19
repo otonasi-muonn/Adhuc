@@ -257,6 +257,32 @@ def observe():
   assert.deepStrictEqual(past.map((s) => s.commit), [second.id, first.id], "in the order asked, and only commits of this history");
   assert.ok(!told.some((m) => m.type === "past" && m.request === 1 && m.done), "the request that was overtaken is stopped");
   assert.ok(past[1].files.some((f: any[]) => f[0] === "src/greet.ts") && !past[1].files.some((f: any[]) => f[0].startsWith(".adhuc")));
+
+  // An observer written today, after both commits, counts what they had. The
+  // project is as it was; a commit of no history and an observer Adhuc does
+  // not know are not asked about.
+  fs.writeFileSync(path.join(dir, "greeting.star"), 'def observe():\n    return {"kind": "metric", "label": "greet", "value": read("src/greet.ts").count("greet")}\n');
+  await until("an observer written after the commits", () => observer("greeting")?.status === "ok");
+  assert.strictEqual(observer("greeting")?.observations[0].value, 0);
+  const beforeWatch = workingState();
+  const watched = (n: number) => told.filter((m) => m.type === "observed" && m.request === n);
+  await api.receive({ type: "observe", request: 1, observer: "hog", commits: [first.id, second.id] }); // pointless as soon as the next one comes
+  await api.receive({ type: "observe", request: 2, observer: "greeting", commits: [second.id, "f".repeat(40)] });
+  await api.receive({ type: "observe", request: 2, want: [first.id, "f".repeat(40)] });
+  await until("the observer on the past", () => watched(2).some((m) => m.done));
+  const said = watched(2).flatMap((m) => m.lines).map((l: string) => JSON.parse(l));
+  assert.strictEqual(said[0].observer.method, (observer("greeting") as any).method, "the program that ran is the one the page shows");
+  const values = new Map(said.slice(1).map((s: any) => [s.commit, s.values[0]?.value]));
+  assert.ok(values.get(second.id) === 0 && [...values.keys()].every((c) => [first.id, second.id].includes(c as string)), JSON.stringify(said));
+  if (values.has(first.id)) {
+    assert.strictEqual(values.get(first.id), (greetThen.match(/greet/g) ?? []).length); // (asked for late: the run may have been through)
+  }
+  assert.ok(!watched(1).some((m) => m.done), "the observer that was left is stopped");
+  await api.receive({ type: "observe", request: 3, observer: "nobody", commits: [first.id] });
+  assert.ok(watched(3)[0].error && watched(3)[0].done);
+  assert.strictEqual(workingState(), beforeWatch, "observing the past leaves the project as it is");
+  fs.rmSync(path.join(dir, "greeting.star"));
+
   await api.receive({ type: "openPast", commit: first.id, path: "src/greet.ts", line: 2 });
   const doc = vscode.window.activeTextEditor!.document;
   assert.strictEqual(doc.uri.scheme, "adhuc-past");
@@ -313,6 +339,9 @@ def observe():
     return !s.running && s.report && !s.report.observers.some((o) => o.source === "project") && s.report.pending?.some((p) => p.id === "todo");
   });
   assert.strictEqual(observer("loc")?.status, "ok");
+  // Not on the past either.
+  await api.receive({ type: "observe", request: 4, observer: "todo", commits: [first.id] });
+  assert.deepStrictEqual(watched(4).map((m) => [m.lines.length, m.done, !!m.error]), [[0, true, true]]);
 
   // 9. A repository decides what .adhuc is. If it is a link to somewhere else,
   //    "+" must not create anything there.

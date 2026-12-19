@@ -42,12 +42,19 @@ export function parseTour(text: string): TourStage[] {
 // observeTour observes every stage with the engine and returns the reports.
 // The user's own observers are left out (ADHUC_HOME points to an empty
 // folder), so the tour is the same for everyone; the sample's own observer
-// (.adhuc/observers in a later stage) runs as a project observer.
+// (.adhuc/observers in a later stage) runs as a project observer. On the stages
+// before it was written it runs too: what it says about them is put in "later",
+// as a project's past is observed with the observers of today.
 export async function observeTour(exe: string, stages: TourStage[]): Promise<unknown[]> {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "adhuc-tour-"));
   try {
     const home = path.join(base, "home");
-    fs.mkdirSync(home);
+    fs.mkdirSync(path.join(home, "observers"), { recursive: true });
+    for (const [rel, content] of Object.entries(stages[stages.length - 1].files)) {
+      if (rel.startsWith(".adhuc/observers/")) {
+        fs.writeFileSync(path.join(home, "observers", path.posix.basename(rel)), content);
+      }
+    }
     const env = { ...process.env, ADHUC_HOME: home };
     const reports: unknown[] = [];
     for (let i = 0; i < stages.length; i++) {
@@ -62,7 +69,7 @@ export async function observeTour(exe: string, stages: TourStage[]): Promise<unk
           err ? reject(new Error(stderr.trim() || err.message)) : resolve(stdout),
         ),
       );
-      const report = JSON.parse(out) as { root: string; engine: string; observers: { path?: string; method?: string }[]; dirs?: unknown };
+      const report = JSON.parse(out) as { root: string; engine: string; observers: { source: string; path?: string; method?: string }[]; later?: unknown[]; dirs?: unknown };
       // The folder is temporary: paths are kept relative to the sample.
       report.root = "";
       delete report.dirs;
@@ -72,6 +79,8 @@ export async function observeTour(exe: string, stages: TourStage[]): Promise<unk
           ob.path = path.relative(root, ob.path).split(path.sep).join("/");
         }
       }
+      report.later = report.observers.filter((ob) => ob.source === "user");
+      report.observers = report.observers.filter((ob) => ob.source !== "user");
       reports.push(report);
     }
     return reports;

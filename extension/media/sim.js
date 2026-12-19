@@ -1,7 +1,9 @@
 // A small force simulation for the star map: springs (links), repulsion
-// (Barnes–Hut, so its cost grows as n log n), collision, and a pull to the
-// centre. It is deterministic: the same nodes, links, and starting
-// positions always settle the same way.
+// (Barnes–Hut), collision, and a pull to the centre. It is deterministic: the
+// same nodes, links, and starting positions always settle the same way.
+// Pinned nodes push and pull but do not move, so what is known about them is
+// worked out once: a step costs m log n for the m nodes that move, not for all
+// n (while the past is shown, m is the few stars that are new).
 (function (root) {
   "use strict";
 
@@ -13,7 +15,16 @@
       degree[l.b]++;
     }
     for (const l of links) l.bias = degree[l.a] / (degree[l.a] + degree[l.b] || 1);
-    const sim = { nodes, links, alpha: 1, alphaTarget: 0, opts: o, tick, heat, done: () => sim.alpha < o.alphaMin };
+    // repin must be called after a node was pinned or let go.
+    const sim = { nodes, links, alpha: 1, alphaTarget: 0, opts: o, tick, heat, repin: () => (parts = null), done: () => sim.alpha < o.alphaMin };
+    let parts = null;
+
+    function split() {
+      const moving = nodes.filter((n) => !n.pinned), still = nodes.filter((n) => n.pinned);
+      const size = 2 * nodes.reduce((r, n) => Math.max(r, n.r || 0), 0);
+      for (const n of still) n.vx = n.vy = 0;
+      parts = { moving, size, tree: quadtree(still), grid: gridOf(still, size), links: links.filter((l) => !nodes[l.a].pinned || !nodes[l.b].pinned) };
+    }
 
     function heat(a) {
       sim.alpha = Math.max(sim.alpha, a);
@@ -22,8 +33,10 @@
     function tick() {
       sim.alpha += (sim.alphaTarget - sim.alpha) * o.alphaDecay;
       const alpha = sim.alpha;
+      if (!parts) split();
+      const { moving, size } = parts;
       // Springs.
-      for (const l of links) {
+      for (const l of parts.links) {
         const a = nodes[l.a], b = nodes[l.b];
         let dx = b.x + b.vx - a.x - a.vx || 1e-6, dy = b.y + b.vy - a.y - a.vy || 1e-6;
         const d = Math.sqrt(dx * dx + dy * dy);
@@ -40,27 +53,16 @@
         }
       }
       // Repulsion.
-      const tree = quadtree(nodes);
-      if (tree) {
-        const t2 = o.theta * o.theta;
-        for (const n of nodes) {
-          if (n.pinned || !n.charge) continue;
-          repel(tree, n, alpha, t2);
-        }
-      }
+      const t2 = o.theta * o.theta;
+      for (const tree of [parts.tree, quadtree(moving)]) if (tree) for (const n of moving) if (n.charge) repel(tree, n, alpha, t2);
       // Pull toward the centre (each node may have its own anchor).
-      for (const n of nodes) {
-        if (n.pinned) continue;
+      for (const n of moving) {
         const g = (n.gravity === undefined ? o.gravity : n.gravity) * alpha;
         n.vx -= (n.x - (n.ax || 0)) * g;
         n.vy -= (n.y - (n.ay || 0)) * g;
       }
-      collide(nodes, o.collide);
-      for (const n of nodes) {
-        if (n.pinned) {
-          n.vx = n.vy = 0;
-          continue;
-        }
+      if (size) collide(moving, [parts.grid, gridOf(moving, size)], size, o.collide);
+      for (const n of moving) {
         n.vx *= 1 - o.decay;
         n.vy *= 1 - o.decay;
         n.x += n.vx;
@@ -179,45 +181,46 @@
     c.cy = y / (w || 1);
   }
 
-  // collide pushes overlapping nodes apart, using a grid of cells as large as
-  // the largest radius.
-  function collide(nodes, strength) {
-    let rmax = 0;
-    for (const n of nodes) if (n.r > rmax) rmax = n.r;
-    if (!rmax) return;
-    const size = rmax * 2;
+  const cellKey = (x, y) => (x * 73856093) ^ (y * 19349663);
+
+  // gridOf sorts nodes into cells as wide as the largest of all nodes.
+  function gridOf(nodes, size) {
     const grid = new Map();
     for (const n of nodes) {
       if (!n.r) continue;
-      const key = Math.floor(n.x / size) * 73856093 ^ Math.floor(n.y / size) * 19349663;
+      const key = cellKey(Math.floor(n.x / size), Math.floor(n.y / size));
       (grid.get(key) || grid.set(key, []).get(key)).push(n);
     }
+    return grid;
+  }
+
+  // collide pushes each of nodes out of what it overlaps. Only n itself is
+  // pushed: the other one, if it moves, has its own turn.
+  function collide(nodes, grids, size, strength) {
     for (const n of nodes) {
-      if (!n.r || n.pinned) continue; // (only n itself is pushed here)
+      if (!n.r) continue;
       const gx = Math.floor(n.x / size), gy = Math.floor(n.y / size);
-      for (let i = -1; i <= 1; i++)
-        for (let j = -1; j <= 1; j++) {
-          const list = grid.get((gx + i) * 73856093 ^ (gy + j) * 19349663);
-          if (!list) continue;
-          for (const m of list) {
-            if (m === n || m.r === 0) continue;
-            let dx = n.x - m.x, dy = n.y - m.y;
-            const min = n.r + m.r;
-            let d2 = dx * dx + dy * dy;
-            if (d2 >= min * min) continue;
-            if (d2 === 0) {
-              dx = (n.index - m.index) * 1e-3 || 1e-3;
-              dy = 1e-3;
-              d2 = dx * dx + dy * dy;
-            }
-            const d = Math.sqrt(d2);
-            const push = ((min - d) / d) * strength * 0.5;
-            const wn = m.r * m.r / (n.r * n.r + m.r * m.r);
-            n.vx += dx * push * wn;
-            n.vy += dy * push * wn;
-          }
-        }
+      for (const grid of grids)
+        for (let i = -1; i <= 1; i++)
+          for (let j = -1; j <= 1; j++) for (const m of grid.get(cellKey(gx + i, gy + j)) || []) if (m !== n) part(n, m, strength);
     }
+  }
+
+  function part(n, m, strength) {
+    let dx = n.x - m.x, dy = n.y - m.y;
+    const min = n.r + m.r;
+    let d2 = dx * dx + dy * dy;
+    if (d2 >= min * min) return;
+    if (d2 === 0) {
+      dx = (n.index - m.index) * 1e-3 || 1e-3;
+      dy = 1e-3;
+      d2 = dx * dx + dy * dy;
+    }
+    const d = Math.sqrt(d2);
+    const push = ((min - d) / d) * strength * 0.5;
+    const wn = (m.r * m.r) / (n.r * n.r + m.r * m.r);
+    n.vx += dx * push * wn;
+    n.vy += dy * push * wn;
   }
 
   // hash gives a stable pseudo-random number in [0, 1) for a string.

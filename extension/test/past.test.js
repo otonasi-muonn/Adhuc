@@ -11,6 +11,7 @@ const os = require("os");
 const path = require("path");
 const M = require("../media/model.js");
 const P = require("../media/past.js");
+const T = require("../media/trend.js");
 
 const ENGINE = (() => {
   const exe = process.platform === "win32" ? "adhuc.exe" : "adhuc";
@@ -39,9 +40,117 @@ function repository(t) {
     git("add", "-A");
     git("commit", "-q", "-m", `commit ${i}`);
   });
-  const env = { ...process.env, ADHUC_CACHE: path.join(dir, ".git", "adhuc-cache") };
-  return (args, input) => execFileSync(ENGINE, ["history", "--root", dir, ...args], { input: input || "", encoding: "utf8", env }).trim().split("\n");
+  const home = path.join(dir, ".git", "adhuc-home");
+  const env = { ...process.env, ADHUC_CACHE: path.join(dir, ".git", "adhuc-cache"), ADHUC_HOME: home };
+  const engine = (args, input) => execFileSync(ENGINE, ["history", "--root", dir, ...args], { input: input || "", encoding: "utf8", env }).trim().split("\n");
+  // An observer of the user's own, which no commit knows of.
+  engine.observer = (id, code) => (fs.mkdirSync(path.join(home, "observers"), { recursive: true }), fs.writeFileSync(path.join(home, "observers", id + ".star"), code));
+  return engine;
 }
+
+// The page reads the past through a light model. Whatever it says is what the
+// full model of the same commit says.
+test("the light model of a commit says what the full one says", (t) => {
+  const engine = repository(t);
+  const h = P.create(() => {});
+  h.list(JSON.parse(engine([])[0]));
+  const ids = h.commits.map((c) => c.id);
+  h.ask(ids, [], 0);
+  for (const line of engine(["--at", ids.join(","), "--have", "-"])) h.receive({ request: 1, line });
+  for (const id of ids) {
+    const full = M.build(h.report(id));
+    const light = h.model(h.report(id));
+    const unit = (u) => [u.id, u.index, u.kind, u.name, u.path, u.line, u.end, u.depth, u.hash, u.count];
+    assert.deepEqual(light.units.map(unit), full.units.map(unit));
+    assert.deepEqual([...light.files.keys()], [...full.files.keys()]);
+    assert.deepEqual(M.neighbours(light, { k: 6, min: 0 }), M.neighbours(full, { k: 6, min: 0 }));
+    for (const u of full.units) assert.equal(M.unitAt(light, u.path, u.line), M.locate(full, u.path, u.line).unit);
+    assert.deepEqual(light.units.map((u) => [...u.feats.keys()].sort()), full.units.map((u) => [...u.feats.keys()].sort()), "and the rest when it is asked for");
+  }
+});
+
+test("the lines at each commit are the real ones, or unknown", (t) => {
+  const engine = repository(t);
+  const [first, ...rest] = engine([]);
+  const scales = rest.map((l) => JSON.parse(l));
+  const history = JSON.parse(first);
+  const count = (i) => Object.values(COMMITS.slice(0, i + 1).reduce((all, c) => ({ ...all, ...c }), {})).reduce((n, text) => n + (text ? text.split("\n").length - 1 : 0), 0);
+  const h = P.create(() => {});
+  h.list(history);
+  h.addScales(scales.slice(0, 2), false);
+  assert.equal(h.lines, null, "not before all are there");
+  h.addScales(scales.slice(2), true);
+  assert.deepEqual(h.lines, [count(0), count(1), count(2)]);
+
+  // A history that begins midway is counted back from the newest commit.
+  const midway = { ...history, commits: history.commits.slice(0, 2), truncated: true };
+  h.list(midway);
+  h.addScales(scales.slice(0, 2), true);
+  assert.equal(h.lines, null, "a sum of changes is not a number of lines");
+  h.addScales([], true, count(2));
+  assert.deepEqual(h.lines, [count(1), count(2)]);
+});
+
+test("an observer of today on the past: numbers, and why there is none", (t) => {
+  const engine = repository(t);
+  const observer = (word) => `def observe():
+    readme = read("README.md").strip()
+    if readme == "1":
+        return skip("対象がない")
+    n = len([p for p in files("*.js") if "${word}" in read(p)])
+    return [{"kind": "metric", "label": "数", "unit": "個", "value": n}] + ([{"kind": "items", "label": "名前", "items": []}] if files("lib/*") else [])
+`;
+  engine.observer("mine", observer("stay"));
+  const sent = [];
+  const trend = T.create((msg) => sent.push(msg));
+  const h = P.create(() => {});
+  h.list(JSON.parse(engine([])[0]));
+  const [c0, c1, c2] = h.ids;
+  const run = (msg) => engine(["--at", "-", "--observe", msg.observer], msg.commits.join("\n") + "\n\n");
+  const method = (lines) => JSON.parse(lines[0]).observer.method;
+
+  const m1 = method(run({ observer: "mine", commits: [c0] }));
+  trend.follow({ id: "mine", method: m1 }, h.ids, c2);
+  assert.deepEqual([sent.length, sent[0].commits], [1, [c2, c0, c1]], "where the user is comes first");
+  trend.follow({ id: "mine", method: m1 }, h.ids, c1);
+  assert.equal(sent.length, 1, "what is running is not started again");
+  const lines = run(sent[0]);
+  assert.deepEqual(trend.receive({ request: sent[0].request, lines: lines.slice(0, 2) }), [c2]);
+  assert.deepEqual(trend.point(c2, "metric:数"), { v: 0, more: undefined }, "a real zero");
+  assert.deepEqual(trend.point(c0, "metric:数"), { gap: "waiting" }, "not counted yet is not a zero");
+  trend.receive({ request: sent[0].request, lines: lines.slice(2), done: true });
+  assert.deepEqual(trend.point(c0, "metric:数"), { gap: "skipped", text: "対象がない" });
+  assert.equal(trend.point(c1, "items:名前").gap, "absent", "the observer gave no such number there");
+  assert.deepEqual(trend.point(c2, "items:名前"), { v: 0, more: undefined });
+  assert.equal(trend.result(c2).observations[0].value, 0, "all it said is there too");
+  assert.deepEqual([trend.count().done, trend.count().running], [3, false]);
+  trend.follow(null, h.ids);
+  trend.follow({ id: "mine", method: m1 }, h.ids, c2);
+  assert.equal(sent.length, 1, "nothing is counted twice: commits do not change");
+
+  // Another program is another question, with its own answers. If the file
+  // changed again after the page heard of it, what comes is not taken.
+  engine.observer("mine", observer("go"));
+  const m2 = method(run({ observer: "mine", commits: [c0] }));
+  trend.follow({ id: "mine", method: m2 }, h.ids, c2);
+  assert.equal(trend.point(c2, "metric:数").gap, "waiting", "the old program's number is not shown for the new one");
+  engine.observer("mine", observer("x"));
+  assert.deepEqual(trend.receive({ request: sent[1].request, lines: run(sent[1]) }), []);
+  assert.equal(trend.point(c2, "metric:数").gap, "none");
+  assert.match(trend.count().stopped, /方法が変わりました/);
+  assert.equal(sent[2].observer, null, "and the run is stopped");
+
+  // Looking at another observer stops the one before; late answers are let go.
+  trend.follow({ id: "loc", method: "builtin:x" }, h.ids, c0);
+  trend.follow({ id: "mine", method: m1 }, h.ids, c0);
+  assert.deepEqual([sent[4].observer, sent.length], [null, 5]);
+  assert.deepEqual(trend.receive({ request: sent[3].request, lines: lines.slice(1), done: true }), []);
+
+  // A failure is said as one, and what did come stays.
+  trend.follow({ id: "other", method: "builtin:x" }, h.ids, c0);
+  trend.receive({ request: sent[5].request, lines: [JSON.stringify({ commit: c0, status: "error", error: "boom", values: [], result: {} })], done: true, error: "stopped" });
+  assert.deepEqual([trend.point(c0, "metric:数"), trend.point(c1, "metric:数"), trend.count().stopped], [{ gap: "error", text: "boom" }, { gap: "none" }, "stopped"]);
+});
 
 test("the past is asked for once, and put together as the present is", (t) => {
   const engine = repository(t);

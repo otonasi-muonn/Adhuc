@@ -63,6 +63,7 @@ interface View {
 }
 
 const REFRESH_DELAY_MS = 800;
+const DUST = "adhuc.starsOfTodayInThePast"; // how the user likes to look at the past
 
 let context: vscode.ExtensionContext;
 let panel: vscode.WebviewPanel | undefined;
@@ -156,6 +157,9 @@ async function disallowProject() {
   const root = workspaceRoot();
   if (root) {
     await setPermission(root, "denied");
+    if (state.report?.observers.find((o) => o.id === watchRun?.observer)?.source === "project") {
+      stopWatching();
+    }
     await refresh(true);
     vscode.window.showInformationMessage("Adhuc: このプロジェクトに含まれる観測は実行しません（組み込みと自分の観測はそのまま使えます）。");
   }
@@ -654,6 +658,7 @@ function openPanel() {
 <script nonce="${nonce}" src="${asset("sim.js")}"></script>
 <script nonce="${nonce}" src="${asset("map.js")}"></script>
 <script nonce="${nonce}" src="${asset("past.js")}"></script>
+<script nonce="${nonce}" src="${asset("trend.js")}"></script>
 <script nonce="${nonce}" src="${asset("timeline.js")}"></script>
 <script nonce="${nonce}" src="${asset("main.js")}"></script>
 </body>
@@ -673,10 +678,11 @@ function openPanel() {
   }
 }
 
-async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown; stage?: number; request?: number; commit?: string; commits?: unknown; have?: unknown }) {
+async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown; stage?: number; request?: number; commit?: string; commits?: unknown; have?: unknown; observer?: string | null; want?: unknown; dust?: boolean }) {
   switch (msg.type) {
     case "ready":
       postedGeneration = -1;
+      panel?.webview.postMessage({ type: "settings", dust: context.globalState.get(DUST, false) });
       post();
       panel?.webview.postMessage({ type: "baseline", baseline });
       if (tourAsked || firstTime()) {
@@ -687,6 +693,16 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
       break;
     case "past":
       readPast(Number(msg.request), strings(msg.commits), strings(msg.have));
+      break;
+    case "observe":
+      if (msg.want !== undefined) {
+        wantPast(Number(msg.request), strings(msg.want));
+      } else {
+        observePast(Number(msg.request), msg.observer, strings(msg.commits));
+      }
+      break;
+    case "setting":
+      await context.globalState.update(DUST, !!msg.dust);
       break;
     case "openPast":
       if (msg.commit && commitTimes.has(msg.commit) && msg.path) {
@@ -799,17 +815,21 @@ function besideMap(): vscode.ViewColumn {
 
 type TimeMessage =
   | { type: "history"; history: { none?: string; commits: { id: string; time: number; subject: string }[]; truncated?: boolean; shallow?: boolean; watch?: string } }
-  | { type: "scales"; scales: unknown[]; done: boolean }
+  | { type: "scales"; scales: unknown[]; done: boolean; lines?: number }
   | { type: "worktree"; uncommitted: number | null }
-  | { type: "past"; request: number; line?: string; done?: boolean; error?: string };
+  | { type: "past"; request: number; line?: string; done?: boolean; error?: string }
+  | { type: "observed"; request: number; lines: string[]; done: boolean; error?: string };
 
 const PAST_SCHEME = "adhuc-past";
 const SCALES_EVERY_MS = 200;
+const OBSERVED_EVERY_MS = 100;
 const commitTimes = new Map<string, number>(); // the commits the engine listed: no others are asked for
 let historyRun: ChildProcess | undefined;
 let pastRun: ChildProcess | undefined;
 let pastTimer: NodeJS.Timeout | undefined;
 let pastAsked = 0;
+let watchRun: { request: number; observer: string; child: ChildProcess } | undefined; // an observer on the past
+let watchTimer: NodeJS.Timeout | undefined;
 let historyWatch: string | undefined; // git writes it when HEAD moves
 let historyStamp = "";
 let statusRun = 0;
@@ -832,8 +852,9 @@ function postTime(msg: TimeMessage) {
 }
 
 // engineLines runs the engine and hands over its output line by line. After
-// the process is stopped, nothing more is heard of it.
-function engineLines(args: string[], input: string | undefined, onLine: (line: string) => void, onEnd: (error?: string) => void): ChildProcess {
+// the process is stopped, nothing more is heard of it. open: there will be
+// more input later.
+function engineLines(args: string[], input: string | undefined, onLine: (line: string) => void, onEnd: (error?: string) => void, open = false): ChildProcess {
   const child = spawn(enginePath(), args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   let rest: string[] = []; // a line can be megabytes, in many chunks
   let errors = "";
@@ -857,7 +878,10 @@ function engineLines(args: string[], input: string | undefined, onLine: (line: s
   });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => (errors = (errors + chunk).slice(0, 4000)));
   child.stdin.on("error", () => undefined); // stopped before it read everything
-  child.stdin.end(input ?? "");
+  child.stdin.write(input ?? "");
+  if (!open) {
+    child.stdin.end();
+  }
   child.on("error", (e) => end(e.message));
   child.on("close", (code) => end(code ? errors.trim().replace(/^adhuc: /, "") || `exit ${code}` : undefined));
   return child;
@@ -868,6 +892,7 @@ function stopReadingPast() {
   pastRun?.kill();
   clearTimeout(pastTimer);
   historyRun = pastRun = pastTimer = undefined;
+  stopWatching();
 }
 
 function loadHistory() {
@@ -878,9 +903,10 @@ function loadHistory() {
   historyRun?.kill();
   let listed = false;
   let scales: unknown[] = [];
+  let lines: number | undefined; // of a history that begins midway: all lines at its last commit
   let sent = Date.now();
   const flush = (done: boolean) => {
-    postTime({ type: "scales", scales, done });
+    postTime({ type: "scales", scales, done, lines });
     scales = [];
     sent = Date.now();
   };
@@ -889,6 +915,10 @@ function loadHistory() {
     undefined,
     (line) => {
       const data = JSON.parse(line);
+      if (listed && data.id === undefined) {
+        lines = data.lines;
+        return;
+      }
       if (listed) {
         scales.push(data);
         if (Date.now() - sent > SCALES_EVERY_MS) {
@@ -954,6 +984,61 @@ function readPast(request: number, commits: string[], have: string[]) {
     },
     hurried ? 60 : 0,
   );
+}
+
+// observePast has one of today's observers run on the files of past commits, in
+// processes that live only as long as someone wants the answer. The engine
+// finds the program itself, by the ID it has in a run of today: what is not
+// allowed to run now does not run on the past either, and what past commits
+// carry is never run (engine/watch.go).
+function observePast(request: number, id: string | null | undefined, commits: string[]) {
+  const root = workspaceRoot();
+  stopWatching();
+  if (!id) {
+    return;
+  }
+  const ob = state.report?.observers.find((o) => o.id === id);
+  const ids = commits.filter((c) => commitTimes.has(c));
+  if (!root || !ob || ob.held || !ids.length || (ob.source === "project" && !projectAllowed(root))) {
+    postTime({ type: "observed", request, lines: [], done: true, error: "この観測は、今は実行できません" });
+    return;
+  }
+  let lines: string[] = [];
+  let sent = 0;
+  const flush = (done = false, error?: string) => {
+    clearTimeout(watchTimer);
+    watchTimer = undefined;
+    postTime({ type: "observed", request, lines, done, error });
+    lines = [];
+    sent = Date.now();
+  };
+  const child = engineLines(
+    ["history", "--root", root, "--at", "-", "--observe", id, ...(projectAllowed(root) ? ["--project"] : [])],
+    ids.join("\n") + "\n\n",
+    (line) => {
+      lines.push(line);
+      watchTimer ??= setTimeout(flush, Math.max(0, sent + OBSERVED_EVERY_MS - Date.now()));
+    },
+    (error) => {
+      watchRun = undefined;
+      flush(true, error);
+    },
+    true,
+  );
+  watchRun = { request, observer: id, child };
+}
+
+// wantPast: the user is looking at these commits, so they go first.
+function wantPast(request: number, commits: string[]) {
+  if (watchRun?.request === request) {
+    watchRun.child.stdin?.write(commits.filter((c) => commitTimes.has(c)).map((c) => c + "\n").join(""));
+  }
+}
+
+function stopWatching() {
+  watchRun?.child.kill();
+  clearTimeout(watchTimer);
+  watchRun = watchTimer = undefined;
 }
 
 // A past file says when it is from in its name, which is all a tab shows.
