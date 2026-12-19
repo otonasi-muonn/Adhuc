@@ -32,8 +32,9 @@ import (
 
 const blobsCommand = "__blobs"
 
+var maxCommits = 10000 // of the first-parent history, newest first (the tests use fewer)
+
 const (
-	maxCommits      = 10000    // of the first-parent history, newest first
 	maxSubject      = 300      // of a commit message's first line
 	maxPastCommits  = 64       // states asked for at once
 	pastChunk       = 8        // commits whose new files are parsed together
@@ -44,7 +45,9 @@ const (
 )
 
 // History is the first line of `adhuc history`. The lines after it say how
-// much each commit changed (CommitScale), as git counts them.
+// much each commit changed (CommitScale), as git counts them. When older
+// commits are left out, those do not add up to how much there is: a last line
+// says that ({"lines": at the newest commit}), to count back from.
 type History struct {
 	// Why there is no history to show: "no-git" (not in a git repository) or
 	// "no-commits".
@@ -173,7 +176,14 @@ func writeHistory(dir string, stdout io.Writer) error {
 	if err := enc.Encode(h); err != nil {
 		return err
 	}
-	return writeScales(abs, prefix, enc)
+	if err := writeScales(abs, prefix, enc); err != nil || !h.Truncated {
+		return err
+	}
+	n, err := linesAtHead(abs)
+	if err != nil {
+		return err
+	}
+	return enc.Encode(map[string]int{"lines": n})
 }
 
 var mergedPull = regexp.MustCompile(`^Merge pull request (#\d+) from `)
@@ -200,7 +210,24 @@ func uncommitted(dir string) (int, error) {
 
 func writeScales(dir, prefix string, enc *json.Encoder) error {
 	// -m: merges too, against their first parent, also before git 2.31.
-	cmd := gitCommand(dir, logArgs(prefix, "-m", "--no-ext-diff", "--no-textconv", "-z", "--numstat", "-M", "--format=%x01%H")...)
+	return readScales(gitCommand(dir, logArgs(prefix, "-m", "--no-ext-diff", "--no-textconv", "-z", "--numstat", "-M", "--format=%x01%H")...), nil, func(s *CommitScale) error { return enc.Encode(s) })
+}
+
+// linesAtHead counts the lines that are there now, by the same rules: all of
+// them were added, compared with nothing.
+func linesAtHead(dir string) (int, error) {
+	nothing, err := gitOutput(dir, "hash-object", "-t", "tree", "--stdin")
+	if err != nil {
+		return 0, err
+	}
+	all := &CommitScale{}
+	err = readScales(gitCommand(dir, "diff-tree", "-r", "--no-ext-diff", "--no-textconv", "-z", "--numstat", nothing, "HEAD", "--", "."), all, func(*CommitScale) error { return nil })
+	return all.Added, err
+}
+
+// readScales reads what git prints with --numstat -z: for one comparison into
+// cur, or for commits (cur is nil), each after a line that names it.
+func readScales(cmd *exec.Cmd, cur *CommitScale, each func(*CommitScale) error) error {
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -211,12 +238,11 @@ func writeScales(dir, prefix string, enc *json.Encoder) error {
 	// When the reader goes away halfway, git must not be left writing.
 	defer func() { pipe.Close(); cmd.Process.Kill(); cmd.Wait() }()
 	r := bufio.NewReaderSize(pipe, 1<<16)
-	var cur *CommitScale
 	flush := func() error {
 		if cur == nil {
 			return nil
 		}
-		return enc.Encode(cur)
+		return each(cur)
 	}
 	for {
 		field, err := r.ReadString(0)
@@ -259,6 +285,7 @@ func writeScales(dir, prefix string, enc *json.Encoder) error {
 // objects reads the repository through two long-lived git processes, so that
 // moving through many commits does not start one for each.
 type objects struct {
+	reading       sync.Mutex // of content: observers read files side by side (watch.go)
 	content, size *catFile
 	sizes         map[string]int64
 	trees         map[string][]treeEntry
@@ -330,9 +357,16 @@ func (c *catFile) head() (id, kind string, size int64, err error) {
 	return f[0], f[1], size, err
 }
 
+// largeError is what read says about an object larger than asked for.
+type largeError struct{ max int64 }
+
+func (e largeError) Error() string { return fmt.Sprintf("larger than %d KB", e.max>>10) }
+
 // read returns an object of the kind asked for, or an error when it is
 // missing or larger than max. name never comes from a file's name.
 func (o *objects) read(name, kind string, max int64) ([]byte, error) {
+	o.reading.Lock()
+	defer o.reading.Unlock()
 	if _, err := fmt.Fprintln(o.content.in, name); err != nil {
 		return nil, err
 	}
@@ -347,7 +381,7 @@ func (o *objects) read(name, kind string, max int64) ([]byte, error) {
 		if got != kind {
 			return nil, fmt.Errorf("%s is a %s", name, got)
 		}
-		return nil, fmt.Errorf("larger than %d KB", max>>10)
+		return nil, largeError{max}
 	}
 	data := make([]byte, size)
 	if _, err := io.ReadFull(o.content.out, data); err != nil {
@@ -586,6 +620,7 @@ func writePast(dir string, commits []string, have map[string]bool, stdout io.Wri
 type blobJob struct {
 	Cache string     `json:"cache"`
 	Blobs []blobText `json:"blobs"`
+	Quiet bool       `json:"quiet,omitempty"` // only put them in the cache
 }
 
 type blobText struct {
@@ -602,6 +637,7 @@ type blobResult struct {
 
 // parse reads the structure of files in processes of their own, like the
 // indexer (index.go). When one is stopped, its files are said to be unread.
+// Without found, the structures are only put in the cache.
 func (o *objects) parse(need map[string]pastFile, cache string, found map[string]json.RawMessage, reasons map[string]string) error {
 	keys := make([]string, 0, len(need))
 	for k := range need {
@@ -609,7 +645,7 @@ func (o *objects) parse(need map[string]pastFile, cache string, found map[string
 	}
 	sort.Strings(keys)
 	for len(keys) > 0 {
-		job := blobJob{Cache: cache}
+		job := blobJob{Cache: cache, Quiet: found == nil}
 		size := 0
 		for len(keys) > 0 && size < maxParseRequest {
 			key := keys[0]
@@ -634,6 +670,9 @@ func (o *objects) parse(need map[string]pastFile, cache string, found map[string
 		out, _, err := isolate(blobsCommand, job, syntaxLimits, maxIndexOutput)
 		if err == nil {
 			err = json.Unmarshal(out, &r)
+		}
+		if job.Quiet {
+			continue
 		}
 		for _, b := range job.Blobs {
 			switch {
@@ -672,6 +711,9 @@ func blobsChild(stdin io.Reader, stdout io.Writer) int {
 				s, err := ParseSyntax(b.Lang, unixLines(b.Text))
 				if err == nil {
 					writeCached(j.Cache, syntaxKey(b.Lang, b.ID), s)
+					if j.Quiet {
+						continue
+					}
 					raw, err = json.Marshal(s)
 				}
 				mu.Lock()

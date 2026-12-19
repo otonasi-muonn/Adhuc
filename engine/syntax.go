@@ -714,10 +714,15 @@ func syntaxCacheDir() string {
 }
 
 func syntaxKey(lang, blob string) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "adhuc-syntax/%d/%s/%s/%s", syntaxFormat, EngineVersion, lang, blob)
-	return hex.EncodeToString(h.Sum(nil))
+	return sha256Hex([]byte(fmt.Sprintf("adhuc-syntax/%d/%s/%s/%s", syntaxFormat, EngineVersion, lang, blob)))
 }
+
+func sha256Hex(data []byte) string {
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])
+}
+
+func cachePath(dir, key string) string { return filepath.Join(dir, key[:2], key+".json") }
 
 // readCachedRaw returns an entry as it was written, checked for shape only:
 // past states are passed on, not looked into.
@@ -725,7 +730,7 @@ func readCachedRaw(dir, key string) json.RawMessage {
 	if dir == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, key[:2], key+".json"))
+	data, err := os.ReadFile(cachePath(dir, key))
 	if err != nil || !bytes.HasPrefix(data, []byte(`{"lang":`)) || !bytes.Contains(data, []byte(`"functions":[`)) || !bytes.Contains(data, []byte(`"statements":[`)) || !json.Valid(data) {
 		return nil
 	}
@@ -736,7 +741,7 @@ func readCached(dir, key string) *Syntax {
 	if dir == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, key[:2], key+".json"))
+	data, err := os.ReadFile(cachePath(dir, key))
 	if err != nil {
 		return nil
 	}
@@ -765,7 +770,7 @@ func writeCached(dir, key string, s *Syntax) {
 	}
 	_, werr := tmp.Write(data)
 	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Rename(tmp.Name(), filepath.Join(sub, key+".json")) != nil {
+	if werr != nil || cerr != nil || os.Rename(tmp.Name(), cachePath(dir, key)) != nil {
 		os.Remove(tmp.Name())
 	}
 }

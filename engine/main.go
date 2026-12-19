@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	_ "embed"
 	"encoding/json"
 	"flag"
@@ -19,7 +20,7 @@ import (
 // skill text changes, so an installed skill can tell it is out of date.
 const (
 	EngineVersion = "0.4.0"
-	SkillVersion  = 5
+	SkillVersion  = 6
 )
 
 //go:embed GUIDE.md
@@ -68,6 +69,10 @@ const usage = `usage:
                      read from git without touching the working tree
   adhuc history [--root DIR] --at COMMIT --show PATH
                      print a file as it was at a commit
+  adhuc history [--root DIR] --at COMMIT,...|- --observe ID [--project]
+                     run one of today's observers on the files as they were at commits,
+                     and print a line for each (- reads the commits from standard input,
+                     one per line, up to an empty line)
   adhuc guide        print how to write an observer (the observation standard)
   adhuc syntax FILE  print the structure Adhuc reads from a TypeScript/JavaScript file
                      (what an observer gets from syntax(path))
@@ -97,6 +102,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return syntaxChild(os.Stdin, stdout)
 	case blobsCommand:
 		return blobsChild(os.Stdin, stdout)
+	case pastCommand:
+		return pastChild(os.Stdin, stdout)
 	case "history":
 		return history(args[1:], stdout, stderr)
 	case "guide":
@@ -181,6 +188,8 @@ func history(args []string, stdout, stderr io.Writer) int {
 	at := fs.String("at", "", "print the project as it was at these commits (comma-separated full IDs)")
 	have := fs.String("have", "", "with --at: a file (or - for standard input) naming the structures already held, one <blob>.<language> per line")
 	show := fs.String("show", "", "with --at: print this file as it was at the commit")
+	observer := fs.String("observe", "", "with --at: run this observer, as it is now, on the files of the commits")
+	project := fs.Bool("project", false, "with --observe: the project's own observers count too; pass it only for projects the user has allowed")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -208,6 +217,31 @@ func history(args []string, stdout, stderr io.Writer) int {
 			return fail(err)
 		}
 		stdout.Write(data)
+		return 0
+	}
+	if *observer != "" {
+		ob, err := findObserver(*root, *observer, *project)
+		if err != nil {
+			return fail(err)
+		}
+		commits, more := strings.Split(*at, ","), io.Reader(nil)
+		if *at == "-" {
+			in := bufio.NewReader(os.Stdin)
+			for commits = nil; ; {
+				line, err := in.ReadString('\n')
+				if line = strings.TrimSpace(line); line == "" {
+					break
+				}
+				commits = append(commits, line)
+				if err != nil {
+					break
+				}
+			}
+			more = in
+		}
+		if err := observePast(*root, ob, commits, more, DefaultLimits, stdout); err != nil {
+			return fail(err)
+		}
 		return 0
 	}
 	held := map[string]bool{}
@@ -316,6 +350,31 @@ func observe(root string, sel selection, limits Limits) (*Report, error) {
 		Syntax:    syntax,
 		Pending:   pending,
 	}, nil
+}
+
+// findObserver picks the observer a run of the project uses under an ID today.
+func findObserver(root, id string, withProject bool) (Observer, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return Observer{}, err
+	}
+	layers := [][]Observer{builtins()}
+	if home := adhucHome(); home != "" {
+		layers = append(layers, loadObservers("user", filepath.Join(home, "observers"), "."))
+	}
+	project := loadObservers("project", abs, filepath.Join(".adhuc", "observers"))
+	if withProject {
+		layers = append(layers, project)
+	}
+	for _, o := range merge(layers...) {
+		if o.ID == id {
+			return o, nil
+		}
+	}
+	if hasID(project, id) {
+		return Observer{}, fmt.Errorf("%q is an observer of the project itself: it runs only with --project (for projects the user has allowed)", id)
+	}
+	return Observer{}, fmt.Errorf("no observer with ID %q", id)
 }
 
 // selection is which observers a run includes (see the run flags).

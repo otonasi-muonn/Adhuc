@@ -19,6 +19,7 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 ## 2. Turn the request into an observer
 
 - Restate what the user wants to see as a question the project's files can answer (file names and contents). Observers cannot see git history, the network, the clock, or run commands; if the request needs those, say so instead of approximating silently.
+- "How has X changed over time?" needs no history in the observer: count X in the files as they are. Adhuc runs the observer on past commits by itself and draws its numbers as a graph.
 - Choose the place, and tell the user which one you chose:
   - `<project>/.adhuc/observers/<id>.star` - this project only; it is shared with the repository. Default when the request is about this project. Adhuc runs a project's observers only after the user allows that project once in VS Code.
   - `~/.adhuc/observers/<id>.star` - all of the user's projects. Use when the user wants it everywhere.
@@ -31,6 +32,7 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 - When an item names a thing (a package, a setting, an endpoint, a component), give it a `key`: the same thing gets the same key anywhere. Adhuc lines up observers by key without either knowing the other (for example declared vs. imported packages).
 - For TypeScript / JavaScript, use `syntax(path)` rather than regular expressions to find functions, statements, calls, and assignments. `"{{CLI}}" syntax <file>` prints what it returns for one file. It is syntax, not semantics: report what the code is written as, not what it resolves to.
 - All values in one `items` list mean the same thing in the unit given by `unit`. Do not mix different measures in one list; return several lists instead.
+- Numbers are followed through past commits by their `label`: a numeric `metric`, and how many items a list has. Return the number the user cares about as the first `metric`, with a `unit`, and keep labels constant (no counts or dates in them).
 - Leave `severity` out for plain data. Use `info` for "worth a look", `warning` only for things the user should check (they go to the Problems panel), `error` only for clear breakage by the observer's own definition. Never use severity to mean good or bad code.
 - Security-like observers report candidates. Never present "nothing found" as "safe". Never put a secret value in a label; mask it.
 - When the project has nothing the observer applies to, `return skip("reason")`. A real zero (looked, found none) is returned as a normal result.

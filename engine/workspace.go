@@ -59,6 +59,10 @@ type Workspace struct {
 	// writes it), and syntaxes what this observer already asked for.
 	cache    string
 	syntaxes map[string]starlark.Value
+	// past is set when these are the files of a commit: they are not read from
+	// Dir, but from git, by the blob each of them was (watch.go).
+	past  *blobs
+	blobs map[string]string // path -> blob
 }
 
 func OpenWorkspace(dir string) (*Workspace, error) {
@@ -238,25 +242,37 @@ func (w *Workspace) Read(p string) (string, error) {
 		return "", fmt.Errorf("%q is not a file in this workspace (use a path returned by files())", p)
 	}
 	w.note(&w.read, []string{p})
-	f, err := w.root.Open(filepath.FromSlash(p))
+	text, large, err := w.text(p)
 	if err != nil {
 		return "", err
+	}
+	if large && !contains(w.tooLarge, p) {
+		w.tooLarge = append(w.tooLarge, p)
+	}
+	return text, nil
+}
+
+// text reads a file: "" when it is binary, or too large (which is said).
+func (w *Workspace) text(p string) (text string, large bool, err error) {
+	if w.past != nil {
+		return w.past.text(w.blobs[p])
+	}
+	f, err := w.root.Open(filepath.FromSlash(p))
+	if err != nil {
+		return "", false, err
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxReadBytes+1))
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+		return "", false, err
 	}
 	if len(data) > maxReadBytes {
-		if !contains(w.tooLarge, p) {
-			w.tooLarge = append(w.tooLarge, p)
-		}
-		return "", nil
+		return "", true, nil
 	}
 	if isBinary(data) {
-		return "", nil
+		return "", false, nil
 	}
-	return string(data), nil
+	return string(data), false, nil
 }
 
 // Syntax returns the structure of a TypeScript / JavaScript file as an
@@ -279,9 +295,10 @@ func (w *Workspace) Syntax(p string) (starlark.Value, error) {
 		return starlark.None, nil
 	}
 	w.note(&w.read, []string{p})
-	src, reason := readSource(w, p)
 	var v starlark.Value = starlark.None
-	if reason == "" {
+	if w.past != nil {
+		v = w.past.syntax(lang, w.blobs[p])
+	} else if src, reason := readSource(w, p); reason == "" {
 		if s, _, err := fileSyntax(lang, src, w.cache, false); err == nil {
 			v = syntaxValue(s)
 		}

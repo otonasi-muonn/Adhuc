@@ -179,6 +179,42 @@ func TestPastStructureIsShared(t *testing.T) {
 	}
 }
 
+// What the commits added and removed is what there is. When the oldest are left
+// out, the lines of today are said, to count back from.
+func TestScalesAddUp(t *testing.T) {
+	t.Setenv("ADHUC_CACHE", t.TempDir())
+	dir := project(t, map[string]string{"a.txt": "1\n2\n3\n", "go.sum": "x\n", "data.bin": "a\x00b\n"})
+	commit(t, dir, "1")
+	write(t, dir, "a.txt", "1\n3\n4\n5\nno line end")
+	commit(t, dir, "2")
+	gitIn(t, dir, "mv", "a.txt", "b.txt")
+	write(t, dir, "sub/c.txt", "c\n")
+	head := commit(t, dir, "3")
+	total := func(scales map[string]CommitScale) (n int) {
+		for _, s := range scales {
+			n += s.Added - s.Removed
+		}
+		return n
+	}
+	_, scales := readHistory(t, dir)
+	if n, err := linesAtHead(dir); n != 6 || err != nil || total(scales) != n {
+		t.Errorf("there are 6 lines: %d at HEAD (%v), %d by commit", n, err, total(scales))
+	}
+	if n, _ := linesAtHead(filepath.Join(dir, "sub")); n != 1 {
+		t.Errorf("a folder counts its own: %d", n)
+	}
+	defer func(n int) { maxCommits = n }(maxCommits)
+	maxCommits = 2
+	var out bytes.Buffer
+	if err := writeHistory(dir, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if !strings.Contains(lines[0], `"truncated":true`) || !strings.Contains(lines[0], head) || lines[len(lines)-1] != `{"lines":6}` {
+		t.Errorf("a history that starts in the middle ends with the lines of today:\n%s", out.String())
+	}
+}
+
 // Merges are one step of the first-parent line; a folder inside a repository
 // has its own history; and places without one say why.
 func TestHistoryShapes(t *testing.T) {
