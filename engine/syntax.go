@@ -13,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -676,10 +678,29 @@ func firstLine(src []byte) string {
 // ---- the cache -----------------------------------------------------------
 //
 // A file's structure depends only on its language and contents, so it is
-// kept under the hash of both. Entries never change once written; an edited
-// file is a new entry, and entries not written for cacheTTL are removed.
+// kept under both, the contents named as git names them (blobID): a file that
+// is the same at some commit is the same entry, without reading it (history.go).
+// Entries never change once written; an edited file is a new entry. Entries
+// not written for cacheTTL are removed, and the oldest ones past cacheMax.
 
-const cacheTTL = 14 * 24 * time.Hour
+const (
+	cacheTTL = 14 * 24 * time.Hour
+	cacheMax = 512 << 20
+)
+
+// unixLines makes a file checked out with CRLF the same as the LF one git
+// stores. What is extracted does not depend on it.
+func unixLines(src []byte) []byte {
+	return bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+}
+
+// blobID is the ID git gives to contents.
+func blobID(src []byte) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00", len(src))
+	h.Write(src)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 func syntaxCacheDir() string {
 	if d := os.Getenv("ADHUC_CACHE"); d != "" {
@@ -692,11 +713,23 @@ func syntaxCacheDir() string {
 	return filepath.Join(d, "adhuc", "syntax")
 }
 
-func syntaxKey(lang string, src []byte) string {
+func syntaxKey(lang, blob string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "adhuc-syntax/%d/%s/%s\x00", syntaxFormat, EngineVersion, lang)
-	h.Write(src)
+	fmt.Fprintf(h, "adhuc-syntax/%d/%s/%s/%s", syntaxFormat, EngineVersion, lang, blob)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// readCachedRaw returns an entry as it was written, checked for shape only:
+// past states are passed on, not looked into.
+func readCachedRaw(dir, key string) json.RawMessage {
+	if dir == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(dir, key[:2], key+".json"))
+	if err != nil || !bytes.HasPrefix(data, []byte(`{"lang":`)) || !bytes.Contains(data, []byte(`"functions":[`)) || !bytes.Contains(data, []byte(`"statements":[`)) || !json.Valid(data) {
+		return nil
+	}
+	return data
 }
 
 func readCached(dir, key string) *Syntax {
@@ -737,17 +770,24 @@ func writeCached(dir, key string, s *Syntax) {
 	}
 }
 
-// pruneCache removes old entries, at most once a day.
+// pruneCache removes old entries, at most once an hour.
 func pruneCache(dir string) {
 	if dir == "" {
 		return
 	}
 	marker := filepath.Join(dir, "pruned")
-	if st, err := os.Stat(marker); err == nil && time.Since(st.ModTime()) < 24*time.Hour {
+	if st, err := os.Stat(marker); err == nil && time.Since(st.ModTime()) < time.Hour {
 		return
 	}
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(marker, nil, 0o644)
+	type entry struct {
+		path string
+		size int64
+		at   time.Time
+	}
+	var kept []entry
+	total := int64(0)
 	now := time.Now()
 	subs, _ := os.ReadDir(dir)
 	for _, sub := range subs {
@@ -756,9 +796,29 @@ func pruneCache(dir string) {
 		}
 		entries, _ := os.ReadDir(filepath.Join(dir, sub.Name()))
 		for _, e := range entries {
-			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > cacheTTL {
-				os.Remove(filepath.Join(dir, sub.Name(), e.Name()))
+			info, err := e.Info()
+			if err != nil {
+				continue
 			}
+			p := filepath.Join(dir, sub.Name(), e.Name())
+			if now.Sub(info.ModTime()) > cacheTTL {
+				os.Remove(p)
+				continue
+			}
+			kept = append(kept, entry{p, info.Size(), info.ModTime()})
+			total += info.Size()
+		}
+	}
+	if total <= cacheMax {
+		return
+	}
+	sort.Slice(kept, func(a, b int) bool { return kept[a].at.Before(kept[b].at) })
+	for _, e := range kept {
+		if total <= cacheMax/4*3 {
+			break
+		}
+		if os.Remove(e.path) == nil {
+			total -= e.size
 		}
 	}
 }
@@ -766,7 +826,8 @@ func pruneCache(dir string) {
 // fileSyntax returns the structure of one workspace file's contents, from
 // the cache when it is there. write says whether a parse is stored.
 func fileSyntax(lang string, src []byte, cache string, write bool) (*Syntax, bool, error) {
-	key := syntaxKey(lang, src)
+	src = unixLines(src)
+	key := syntaxKey(lang, blobID(src))
 	if s := readCached(cache, key); s != nil {
 		return s, true, nil
 	}

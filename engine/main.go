@@ -19,7 +19,7 @@ import (
 // skill text changes, so an installed skill can tell it is out of date.
 const (
 	EngineVersion = "0.4.0"
-	SkillVersion  = 4
+	SkillVersion  = 5
 )
 
 //go:embed GUIDE.md
@@ -57,6 +57,17 @@ func main() {
 const usage = `usage:
   adhuc run [--root DIR] [--only ID,...] [--except ID,...] [--project] [--files] [--syntax] [--timeout 10s] [--memory 256]
                      observe a project and print the observations as JSON
+  adhuc history [--root DIR]
+                     list the project's commits (one JSON line), then how much each
+                     changed (a line per commit)
+  adhuc history [--root DIR] --status
+                     count the files that are not committed (runs git status: only for
+                     folders you trust)
+  adhuc history [--root DIR] --at COMMIT,... [--have FILE|-]
+                     print the files and their structure as they were at commits,
+                     read from git without touching the working tree
+  adhuc history [--root DIR] --at COMMIT --show PATH
+                     print a file as it was at a commit
   adhuc guide        print how to write an observer (the observation standard)
   adhuc syntax FILE  print the structure Adhuc reads from a TypeScript/JavaScript file
                      (what an observer gets from syntax(path))
@@ -84,6 +95,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return child(os.Stdin, stdout)
 	case syntaxCommand:
 		return syntaxChild(os.Stdin, stdout)
+	case blobsCommand:
+		return blobsChild(os.Stdin, stdout)
+	case "history":
+		return history(args[1:], stdout, stderr)
 	case "guide":
 		fmt.Fprint(stdout, guide)
 		return 0
@@ -156,6 +171,68 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprint(stderr, usage)
 	return 2
+}
+
+func history(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	root := fs.String("root", ".", "project directory")
+	status := fs.Bool("status", false, "only count the files that are not committed (runs git status; pass it only for folders the user trusts)")
+	at := fs.String("at", "", "print the project as it was at these commits (comma-separated full IDs)")
+	have := fs.String("have", "", "with --at: a file (or - for standard input) naming the structures already held, one <blob>.<language> per line")
+	show := fs.String("show", "", "with --at: print this file as it was at the commit")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	debug.SetMemoryLimit(parentMemoryTarget)
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "adhuc:", err)
+		return 1
+	}
+	if *status {
+		n, err := uncommitted(*root)
+		if err != nil {
+			return fail(err)
+		}
+		return writeJSON(stdout, stderr, map[string]int{"uncommitted": n})
+	}
+	if *at == "" {
+		if err := writeHistory(*root, stdout); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+	if *show != "" {
+		data, err := showPast(*root, *at, *show)
+		if err != nil {
+			return fail(err)
+		}
+		stdout.Write(data)
+		return 0
+	}
+	held := map[string]bool{}
+	if *have != "" {
+		in := io.Reader(os.Stdin)
+		if *have != "-" {
+			f, err := os.Open(*have)
+			if err != nil {
+				return fail(err)
+			}
+			defer f.Close()
+			in = f
+		}
+		data, err := io.ReadAll(io.LimitReader(in, 64<<20))
+		if err != nil {
+			return fail(err)
+		}
+		for _, key := range strings.Fields(string(data)) {
+			held[key] = true
+		}
+	}
+	if err := writePast(*root, strings.Split(*at, ","), held, stdout); err != nil {
+		return fail(err)
+	}
+	return 0
 }
 
 func writeJSON(stdout, stderr io.Writer, v any) int {

@@ -1,6 +1,6 @@
 ---
 name: adhuc
-description: Adds, edits, or debugs Adhuc observers - small Starlark programs that Adhuc runs on every code change and shows in VS Code (a code map, a shelf of lenses, the Problems panel). Use when the user wants to keep seeing something about their code instead of asking each time ("Adhuc で〜を見たい", "〜を観測して", "〜を毎回確認できるように", "コードの〜を可視化して", count / list / find X across the codebase continuously), or mentions Adhuc observers or .star files in .adhuc/observers or ~/.adhuc/observers.
+description: Adds, edits, or debugs Adhuc observers - small Starlark programs that Adhuc runs on every code change and shows in VS Code (a star map of the code, a list of observers, the Problems panel). Use when the user wants to keep seeing something about their code instead of asking each time ("Adhuc で〜を見たい", "〜を観測して", "〜を毎回確認できるように", "コードの〜を可視化して", count / list / find X across the codebase continuously), or mentions Adhuc observers or .star files in .adhuc/observers or ~/.adhuc/observers.
 metadata:
   adhuc-skill-version: "{{SKILL_VERSION}}"
 ---
@@ -43,4 +43,4 @@ The Adhuc CLI is at `{{CLI}}` (quote the path when you run it).
 
 ## 5. Report back
 
-Tell the user, briefly: what the observer shows, where the file is, its known limits, and that Adhuc shows it automatically (it appears on the shelf at the bottom of the Adhuc panel). For a project observer, add that if Adhuc asks whether to run this project's observers, they need to allow it once.
+Tell the user, briefly: what the observer shows, where the file is, its known limits, and that Adhuc shows it automatically (it appears in the 観測 tab of the Adhuc panel). For a project observer, add that if Adhuc asks whether to run this project's observers, they need to allow it once.

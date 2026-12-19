@@ -35,7 +35,7 @@ func project(t *testing.T, files map[string]string) string {
 // Observers run in child processes of this binary; in tests that is the test
 // binary, so it has to answer the child command too.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && (os.Args[1] == childCommand || os.Args[1] == syntaxCommand) {
+	if len(os.Args) > 1 && (os.Args[1] == childCommand || os.Args[1] == syntaxCommand || os.Args[1] == blobsCommand) {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())

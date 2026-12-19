@@ -263,7 +263,7 @@ def observe():
 func TestSyntaxCacheIgnoresDamage(t *testing.T) {
 	dir := t.TempDir()
 	src := []byte("function f() { g(); }\n")
-	key := syntaxKey("javascript", src)
+	key := syntaxKey("javascript", blobID(src))
 	os.MkdirAll(filepath.Join(dir, key[:2]), 0o755)
 	os.WriteFile(filepath.Join(dir, key[:2], key+".json"), []byte("{not json"), 0o644)
 	s, cached, err := fileSyntax("javascript", src, dir, true)
