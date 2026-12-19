@@ -357,8 +357,8 @@
         const emph = focus ? focus.get(n.unit.index) : undefined;
         const dim = focus && emph === undefined;
         const g = sprite(emphHue(n, emph, ov), c);
-        const glow = n.r * (dim ? 2.2 : 3.4 + (emph ? emph.w * 2 : 0));
-        ctx.globalAlpha = dim ? 0.18 : 0.85;
+        const glow = n.r * (dim ? 2.2 : 3.2 + (emph ? emph.w * 0.8 : 0));
+        ctx.globalAlpha = dim ? 0.18 : c.light ? 0.5 : 0.85;
         ctx.drawImage(g, n.x - glow, n.y - glow, glow * 2, glow * 2);
       }
       ctx.globalCompositeOperation = "source-over";

@@ -22,6 +22,7 @@
   // Relations of a feature to a site: on the site's own statement, inside it,
   // in a following statement of the same block, or nested in one of those.
   const SAME = 0, INSIDE = 1, NEXT = 2, DEEP = 3;
+  const MAX_REGION = 200; // following statements of a block that count as around a site
 
   // ---- building --------------------------------------------------------------
 
@@ -268,7 +269,9 @@
     if (st.kind === "import") return out;
     within(st, INSIDE);
     const block = m.blocks[st.block];
-    for (let k = st.pos + 1; k < block.length; k++) {
+    // Far enough down a long block, "after" stops meaning "together".
+    const last = Math.min(block.length, st.pos + 1 + MAX_REGION);
+    for (let k = st.pos + 1; k < last; k++) {
       const t = m.stmts[block[k]];
       if (t.feats.includes(pivot)) break;
       put(t, NEXT);
