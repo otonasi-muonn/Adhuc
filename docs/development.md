@@ -71,7 +71,7 @@ Webview（`extension/media/`）には自動テストがない。組み合わせ�
 
 ## 設計の要点
 
-CLAUDE.md の構想を、0.3.0 では次の形にした（理由は各コミットのメッセージにも残してある）。
+CLAUDE.md の構想を、0.3.0 以降は次の形にした（理由は各コミットのメッセージにも残してある）。
 
 - **観測どうしは互いを知らない。** 共通規格が共有するのは、項目の場所（`path` と `line`）と名前（`key`）だけ。
   `line` は構造の索引で文と関数に置かれ、そこで別々の観測が出会う。`key` は観測どうしの照らし合わせに使う。画面は観測の種類ではなく、結果の形と場所だけを知っている。
@@ -122,7 +122,8 @@ GitHub Actions の標準ランナー（公開リポジトリでは無料）だ�
 
 ## リリースの手順
 
-1. `extension/package.json` の `version` を上げる。README の「はじめかた」は 0.3.0 を Pre-release として入れる手順になっているので、偶数の minor（通常のリリース）にするときは書き直す。
+1. `extension/package.json`（と `package-lock.json`）の `version` を上げる。README の「はじめかた」は通常のリリースを「インストール」で入れる手順になっている。奇数の minor（Pre-release）を出すときは、Pre-release の入れ方を書き足す（0.3.0 の README が例）。
+   - README の画像（`docs/images/`）は、タグの時点のものが Marketplace に表示される（`--baseImagesUrl` がタグを指す）。画像を差し替えるときは、タグより前のコミットに含める。
    - Marketplace は `major.minor.patch` だけを受け付ける。VS Code の推奨に従い、**minor が奇数なら Pre-release、偶数なら通常のリリース**として公開する（例：`0.1.x` は Pre-release、`0.2.0` は通常のリリース）。
    - Marketplace に Pre-release 版しかないと、「Install」を押しても「リリース版がない」と表示され、「Install Pre-Release」を選び直す必要がある（CLI では `--pre-release` が必要。0.1.0 のときに VS Code 1.151 で確認）。0.2.0 からは通常のリリースがあるので、この手順は要らない。
    - Preview という位置付け（Marketplace の Preview 表示、GitHub Releases の題名の「Preview」）は `package.json` の `preview` で決まり、版の番号とは関係しない。
