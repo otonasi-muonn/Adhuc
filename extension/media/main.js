@@ -356,14 +356,15 @@
     }
     const fl = diff.files;
     if (fl && (fl.added.length || fl.removed.length)) lines.push({ text: `ファイル：${[fl.added.length ? `追加 ${fl.added.length}` : "", fl.removed.length ? `削除 ${fl.removed.length}` : ""].filter(Boolean).join(" · ")}`, go: () => go("changes") });
-    for (const o of diff.observers) lines.push({ text: observerChange(o), go: () => (state.report.observers.some((x) => x.id === o.id) ? go("lens", { lens: o.id }) : go("changes")) });
+    for (const o of diff.observers) lines.push({ text: observerChange(o), go: () => (state.report.observers.some((x) => x.id === o.id) ? go("lens", { lens: o.id }) : (state.report.pending || []).some((x) => x.id === o.id) ? go("project") : go("changes")) });
     for (const v of diff.views) lines.push({ text: viewChange(v), go: () => go("compare", { pivot: v.compare, column: null }) });
     if (diff.finds.length) lines.push({ text: `新しく見つかった気になるところ：${diff.finds.length} 件`, go: null });
     return limit ? lines.slice(0, limit) : lines;
   }
 
   function observerChange(o) {
-    if (o.kind === "new") return `観測が加わりました：${o.title}`;
+    if (o.kind === "new" && o.to === "pending") return `このプロジェクトに観測が加わりました（未許可のため、まだ実行していません）：${o.title}`;
+    if (o.kind === "new") return `観測が加わりました：${o.title}${o.to !== "ok" && STATUS[o.to] ? `（${STATUS[o.to]}）` : ""}`;
     if (o.kind === "gone") return `観測がなくなりました：${o.title}`;
     if (o.kind === "method") return `${o.title}：観測の方法が変わったため、前回とは比べていません`;
     if (o.kind === "status") return (STATUS_TO[o.to] || ((t) => `${t}：${o.to}`))(o.title);
@@ -439,7 +440,7 @@
         h(
           "li",
           { class: "change-observer" },
-          h("button", { class: "link", onclick: () => (ob ? go("lens", { lens: o.id }) : null) }, observerChange(o)),
+          h("button", { class: "link", onclick: () => (ob ? go("lens", { lens: o.id }) : (state.report.pending || []).some((x) => x.id === o.id) ? go("project") : null) }, observerChange(o)),
           added.length ? h("ul", { class: "items" }, added.slice(0, 8).map((it) => h("li", { class: "item" }, h("div", { class: "item-main" }, it.path ? h("button", { class: "link item-label", onclick: () => openFile(it.path, it.line) }, "新しく：" + it.label) : h("span", { class: "item-label" }, "新しく：" + it.label), it.path ? h("span", { class: "item-where" }, `${it.path}${it.line ? ":" + it.line : ""}`) : null)))) : null,
         ),
       );
@@ -858,7 +859,7 @@
   function lensView(ob) {
     const body = [];
     const change = diff && diff.observers.find((x) => x.id === ob.id);
-    if (change) body.push(h("p", { class: "note fresh" }, "前回から：" + observerChange(change).replace(`${ob.title}：`, "")));
+    if (change) body.push(h("p", { class: "note fresh" }, "前回から：" + (change.kind === "new" ? "新しく加わった観測です" : observerChange(change).replace(`${ob.title}：`, ""))));
     if (ob.held) body.push(h("p", { class: "note" }, "前回、時間またはメモリの上限を超えたため自動実行を止めています。観測プログラムを直すか、「再観測」でもう一度試せます。"));
     if (ob.status === "error") body.push(h("p", { class: "note" }, "観測の実行中にエラーが起きました。"), h("pre", { class: "error" }, ob.error));
     if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
