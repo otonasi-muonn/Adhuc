@@ -61,6 +61,11 @@
         "category": "Adhuc"
       },
       {
+        "command": "adhuc.tour",
+        "title": "Take the Tour",
+        "category": "Adhuc"
+      },
+      {
         "command": "adhuc.refresh",
         "title": "Observe Again",
         "category": "Adhuc"
@@ -104,7 +109,7 @@
     "build": "npm run build:engine && npm run compile",
     "watch": "tsc -watch -p .",
     "test": "npm run build && npm run test:model && node out/test/runTest.js",
-    "test:model": "node --test test/model.test.js",
+    "test:model": "tsc -p . && node --test test/model.test.js test/tour.test.js",
     "package": "node scripts/package.js"
   },
   "devDependencies": {

@@ -6,10 +6,22 @@
 // places and keys their items share (model.js). Observer output is
 // untrusted, so the DOM is built with textContent only.
 (function () {
-  const vscode = acquireVsCodeApi();
+  const api = acquireVsCodeApi();
+  // Everything the page sends goes through here. During the tour the page
+  // shows a sample, so nothing may reach the user's project: what was seen,
+  // saved views and permissions are dropped, and opening a file opens the
+  // sample's file instead.
+  const vscode = {
+    getState: () => api.getState(),
+    postMessage(msg) {
+      if (!tour) return api.postMessage(msg);
+      if (msg.type === "openFile" || msg.type === "openObserver") api.postMessage({ type: "openTourFile", stage: TOUR[tour.step].stage, path: msg.path, line: msg.line });
+      else if (["refresh", "newObserver", "tour", "tourShown"].includes(msg.type)) api.postMessage(msg);
+    },
+  };
   const M = window.AdhucModel;
   const app = document.getElementById("app");
-  const saved = vscode.getState() || {};
+  const saved = api.getState() || {};
 
   const ui = {
     panel: saved.panel || "home", // home | changes | lens | compare | unit | pair | match | project
@@ -51,7 +63,7 @@
   const VISIT_GAP_MS = 10 * 60 * 1000; // a pause this long starts a new visit
   const DWELL_MS = 1500; // a report counts as seen once shown this long and touched
 
-  const persist = () => vscode.setState({ panel: ui.panel, lens: ui.lens, pivot: ui.pivot, column: ui.column, unit: ui.unit, pair: ui.pair, match: ui.match, place: ui.place, legend: ui.legend, stack });
+  const persist = () => !tour && api.setState({ panel: ui.panel, lens: ui.lens, pivot: ui.pivot, column: ui.column, unit: ui.unit, pair: ui.pair, match: ui.match, place: ui.place, legend: ui.legend, stack });
 
   // ---- words -------------------------------------------------------------------
   // The user-facing language in one place (reviewed as a whole).
@@ -101,7 +113,7 @@
   const nameOfId = (id) => {
     const [path, chain] = id.split("::");
     const last = (chain || "").split("/").pop().replace(/#\d+$/, "");
-    return { path, name: last && !last.startsWith("λ") ? last : "無名関数" };
+    return { path, name: last && !last.startsWith("λ") ? last : "名前のない関数" };
   };
 
   function since(t) {
@@ -197,6 +209,7 @@
 
   function overlayFor() {
     if (!model) return null;
+    if (tour && TOUR[tour.step].overlay && ui.panel === "home") return TOUR[tour.step].overlay();
     if (ui.panel === "lens" && ui.lens) {
       const units = new Map();
       for (const f of model.features.values()) {
@@ -301,11 +314,23 @@
 
   // ---- the overview ------------------------------------------------------------
 
+  // Kinds of discoveries, each under its heading; the kind with the strongest
+  // discovery comes first (found is ordered by score).
+  const KINDS = [
+    { type: "rule", title: "一部だけ違う書き方", card: (d) => ruleCard(d) },
+    { type: "similar", title: "書き方が似ている関数", card: (d) => similarCard(d) },
+    { type: "match", title: "片方にしかない名前", card: (d) => matchCard(d) },
+  ];
+
   function homeView(report) {
-    const rules = found.filter((d) => d.type === "rule");
-    const similar = found.filter((d) => d.type === "similar");
-    const named = found.filter((d) => d.type === "match");
     const noStructure = !model || !model.stmts.length;
+    const kinds = KINDS.map((k) => Object.assign({ list: found.filter((d) => d.type === k.type) }, k))
+      .filter((k) => k.list.length)
+      .sort((a, b) => found.indexOf(a.list[0]) - found.indexOf(b.list[0]));
+    // With several kinds, a few of each come first, so one kind does not push
+    // the others out of sight; the new ones lead.
+    const FEW = kinds.length > 1 ? 3 : Infinity;
+    const shown = (k) => visible("finds:" + k.type, [...k.list.filter(isNew), ...k.list.filter((d) => !isNew(d))], FEW);
     return h(
       "article",
       { class: "details" },
@@ -313,12 +338,7 @@
       changesSummary(),
       h("h3", { class: "section" }, "気になるところ"),
       h("p", { class: "desc" }, "コードから数えた事実です。違いが問題とは限りません。気になったら開いて確かめてください。"),
-      rules.length ? h("h4", { class: "sub" }, "一部だけ違う書き方") : null,
-      rules.length ? h("ul", { class: "finds" }, rules.map(ruleCard)) : null,
-      similar.length ? h("h4", { class: "sub" }, "書き方が似ている関数") : null,
-      similar.length ? h("ul", { class: "finds" }, similar.map(similarCard)) : null,
-      named.length ? h("h4", { class: "sub" }, "片方にしかない名前") : null,
-      named.length ? h("ul", { class: "finds" }, named.map(matchCard)) : null,
+      kinds.map((k) => [h("h4", { class: "sub" }, k.title), h("ul", { class: "finds" }, shown(k).map(k.card)), more("finds:" + k.type, k.list.length, FEW)]),
       counting ? h("p", { class: "empty" }, "数えています…") : null,
       !counting && !found.length && !noStructure ? h("p", { class: "empty" }, "一部だけ違う書き方や、書き方が似ている関数は見つかりませんでした。") : null,
       noStructure ? h("p", { class: "empty" }, "TypeScript / JavaScript のファイルがないため、関数単位では見ていません。観測の結果はファイル単位で星図に表示されます。") : null,
@@ -399,7 +419,7 @@
     if (baseline === undefined || !snap) return null;
     if (!diff || diff.first) return h("section", { class: "changes" }, head(), h("p", { class: "empty" }, "今回見た状態が基準になります。次に開いたとき、ここからの変化がまとまります。"));
     const lines = changeLines();
-    const sinceText = h("span", { class: "meta" }, ` 前回確認（${since(diff.since)}）との比較`);
+    const sinceText = h("span", { class: "meta" }, " " + sinceLabel());
     if (!lines.length) return h("section", { class: "changes" }, head(sinceText), structureNote(), h("p", { class: "empty" }, "前回確認したときから、変化はありません。"));
     const shown = lines.slice(0, 5);
     return h(
@@ -412,7 +432,7 @@
         "div",
         { class: "actions" },
         h("button", { class: "secondary", onclick: () => go("changes") }, "内訳を見る"),
-        h("button", { class: "secondary", title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする"),
+        tour ? null : h("button", { class: "secondary", title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする"),
       ),
     );
   }
@@ -449,7 +469,7 @@
       "article",
       { class: "details" },
       backButton(),
-      h("header", {}, h("h2", {}, "前回からの変化"), h("span", { class: "meta" }, `前回確認（${since(diff.since)}）との比較`)),
+      h("header", {}, h("h2", {}, "前回からの変化"), h("span", { class: "meta" }, sinceLabel())),
       h("p", { class: "desc" }, "前回 Adhuc で確認した状態と、今のコードを比べています。星図では、追加された関数を実線、変更された関数を点線の輪で示しています。"),
       structureNote(),
       fx ? section("追加された関数", fx.added, (f) => unitLink(f.id, `${f.to} 文`)) : null,
@@ -461,8 +481,14 @@
       diff.views.length ? [h("h4", { class: "sub" }, "保存した見方"), h("ul", { class: "change-list" }, diff.views.map((v) => h("li", {}, h("button", { class: "link", onclick: () => go("compare", { pivot: v.compare, column: null }) }, viewChange(v)))))] : null,
       diff.finds.length ? h("p", { class: "note" }, `新しく見つかった気になるところ ${diff.finds.length} 件には、概要で「新しい」の印が付いています。`) : null,
       !diff.count ? h("p", { class: "empty" }, "前回確認したときから、変化はありません。") : null,
-      diff.count ? h("div", { class: "actions" }, h("button", { title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする")) : null,
+      diff.count && !tour ? h("div", { class: "actions" }, h("button", { title: "今の状態を基準にし直し、これからの変化だけを表示します", onclick: markSeen }, "確認済みにする")) : null,
     );
+  }
+
+  function sinceLabel() {
+    if (!tour) return `前回確認（${since(diff.since)}）との比較`;
+    const s = TOUR[tour.step];
+    return s.since === s.stage - 1 ? "ひとつ前の段階との比較" : "最初の Todo アプリとの比較";
   }
 
   function markSeen() {
@@ -486,20 +512,51 @@
     return [list.slice(0, 3).map((s, i) => [i ? "、" : "", siteLink(s)]), list.length > 3 ? ` ほか ${list.length - 3} か所` : ""];
   }
 
+  // A card shows its places on the map while the pointer is on it, so
+  // where they are is seen before anything is read.
   function card(d, onclick, title, body) {
-    return h("li", { class: "find" + (isNew(d) ? " fresh" : ""), onclick }, h("div", { class: "find-title" }, isNew(d) ? h("span", { class: "badge fresh", title: "前回確認したあとに見つかりました" }, "新しい") : null, title), h("div", { class: "find-body" }, body));
+    return h(
+      "li",
+      { class: "find" + (isNew(d) ? " fresh" : ""), "data-type": d.type, onclick, onmouseenter: () => preview(d), onmouseleave: () => preview(null) },
+      h("div", { class: "find-title" }, isNew(d) ? h("span", { class: "badge fresh", title: "前回確認したあとに見つかりました" }, "新しい") : null, title),
+      h("div", { class: "find-body" }, body),
+    );
+  }
+
+  function preview(d) {
+    if (!map) return;
+    let units = null;
+    if (d && d.type === "rule") {
+      const c = compareOf(d.pivot.id, false);
+      const odd = new Set(d.exceptions.map((st) => st.index));
+      units = new Map();
+      if (c) for (const s of c.sites) units.set(s.unit.index, { w: 0.6, odd: odd.has(s.stmt.index) || (units.get(s.unit.index) || {}).odd });
+    } else if (d && d.type === "similar") units = new Map([[d.a.index, { w: 1 }], [d.b.index, { w: 1 }]]);
+    map.setOverlay(units ? { kind: "preview", units } : overlayFor());
+  }
+
+  // tally: n places as n dots, the ones that differ hollow (a bar when there are many).
+  function tally(n, odd) {
+    const title = `${n} か所中 ${n - odd} か所が同じ、${odd} か所が違う`;
+    if (n > 24) {
+      const bar = h("span", { class: "tally-bar" }, h("span", { class: "tally-odd" }));
+      bar.firstChild.style.width = `${Math.max(4, (odd / n) * 100)}%`;
+      return h("span", { class: "tally", title, "aria-hidden": "true" }, bar);
+    }
+    return h("span", { class: "tally", title, "aria-hidden": "true" }, Array.from({ length: n }, (_, i) => h("span", { class: i < n - odd ? "dot" : "dot odd" })));
   }
 
   function ruleCard(d) {
     const p = code(M.featureLabel(d.pivot)), w = code(M.featureLabel(d.with));
     return d.rule === "missing"
-      ? card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " がある場所の多くには、", w, " もあります"], [`${d.n} か所中 ${d.held} か所。ない場所：`, sites(d.exceptions)])
-      : card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " の周りの ", w, " は、多くが if や for の外にあります"], [`${d.n} か所すべてにありますが、${d.exceptions.length} か所は if や for の中：`, sites(d.exceptions)]);
+      ? card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " がある場所の多くには、", w, " もあります"], [tally(d.n, d.n - d.held), `${d.n} か所中 ${d.held} か所。ない場所：`, sites(d.exceptions)])
+      : card(d, () => go("compare", { pivot: d.pivot.id, column: d.with.id }), [p, " の周りの ", w, " は、多くが if や for の外にあります"], [tally(d.n, d.exceptions.length), `${d.n} か所すべてにありますが、${d.exceptions.length} か所は if や for の中：`, sites(d.exceptions)]);
   }
 
+  // Function names alone can repeat (run, login): the file says which.
   function similarCard(d) {
-    const name = (u) => h("button", { class: "link strong", onclick: (ev) => (ev.stopPropagation(), go("unit", { unit: u.id })) }, M.unitLabel(u));
-    return card(d, () => go("pair", { pair: [d.a.id, d.b.id] }), [name(d.a), " と ", name(d.b), " は、書き方がよく似ています"], `${where(d.a.path, d.a.line)} と ${where(d.b.path, d.b.line)} · 共通度 ${Math.round(d.s * 100)}% · 共通：${d.shared.slice(0, 4).map((f) => M.featureLabel(f)).join("、")}`);
+    const name = (u) => [h("button", { class: "link strong", onclick: (ev) => (ev.stopPropagation(), go("unit", { unit: u.id })) }, M.unitLabel(u)), h("span", { class: "in" }, `（${where(u.path)}）`)];
+    return card(d, () => go("pair", { pair: [d.a.id, d.b.id] }), [name(d.a), " と ", name(d.b)], `共通度 ${Math.round(d.s * 100)}% · 共通：${d.shared.slice(0, 4).map((f) => M.featureLabel(f)).join("、")}`);
   }
 
   function matchCard(d) {
@@ -560,11 +617,11 @@
     if (col >= 0) {
       const x = c.columns[col];
       const w = code(M.featureLabel(x.feature));
-      if (x.any === n && x.direct < n) return [p, ` が現れる ${n} か所すべての周りに `, w, ` がありますが、${n - x.direct} か所は if や for の中です。`];
-      return [p, ` が現れる ${n} か所のうち、${x.any} か所の周りに `, w, ` があります（ない場所 ${n - x.any} か所）。`];
+      if (x.any === n && x.direct < n) return [p, ` がある ${n} か所すべてで、その行かそのあとに `, w, ` がありますが、${n - x.direct} か所は if や for の中です。`];
+      return [p, ` がある ${n} か所のうち ${x.any} か所で、その行かそのあとに `, w, ` があります（ない場所 ${n - x.any} か所）。`];
     }
-    if (c.groups.length <= 1) return [p, ` が現れる ${n} か所は、すべて同じ周りの書き方です。`];
-    return [p, ` が現れる ${n} か所を、周りの書き方で比べています。形は ${c.groups.length} 通りあり、最も多い形は ${c.groups[0].length} か所です。`];
+    if (c.groups.length <= 1) return [p, ` がある ${n} か所は、どれも同じ形です（その行とあとに続くものが同じ）。`];
+    return [p, ` がある ${n} か所を、その行とあとに続くもので比べています。形は ${c.groups.length} 通りあり、いちばん多い形は ${c.groups[0].length} か所です。`];
   }
 
   function compareView() {
@@ -623,8 +680,8 @@
         ? h(
             "details",
             { class: "evidence", open: true },
-            h("summary", {}, `内訳：${n} か所の周り`),
-            h("p", { class: "desc" }, `各行が 1 か所です。列は、その文と、同じ { } の中で後に続く文（次の ${M.featureLabel(c.pivot)} まで）にあるもの。● は直接、○ は if や for の中、· はなし。左の丸い印は周りの形で、同じ印は同じ形です。黄色は、最も多い形と違う場所（列を選んだときは、その列で多い側と違う場所）です。列の名前をクリックすると、それに注目します。`),
+            h("summary", {}, `内訳：${n} か所`),
+            h("p", { class: "desc" }, `1 行が 1 か所です。列は、その行と、同じ { } の中でそのあと（次の ${M.featureLabel(c.pivot)} まで）に出てくるもの。● そのまま、○ if や for の中、· なし。左の印が同じ行は同じ形です。黄色は、いちばん多い形と違う場所です（列を選ぶと、その列で多い側と違う場所）。列の名前を押すと、その列に注目します。`),
             h("div", { class: "table-wrap" }, h("table", { class: "matrix" }, h("thead", {}, head), h("tbody", {}, rows))),
             c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
             c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる要素だけにする" : `ほかの要素も表示（全 ${c.columns.length} 列）`) : null,
@@ -634,12 +691,12 @@
   }
 
   function saveButton(kept) {
-    if (!ui.pivot) return null;
+    if (!ui.pivot || tour) return null;
     const f = model && model.features.get(ui.pivot);
     const v = (state.views || []).find((x) => x.compare === ui.pivot);
     return kept
-      ? h("button", { class: "secondary", title: "保存済みです。棚から外します（.adhuc/views.json から消します）", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "見方から外す")
-      : h("button", { title: "棚に残し、コードが変わるたびに数え直します（.adhuc/views.json に保存）", onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : v ? v.title : ui.pivot }) }, "見方として保存");
+      ? h("button", { class: "secondary", title: "保存済みです。棚から外します（.adhuc/views.json から消します）", onclick: () => vscode.postMessage({ type: "removeView", compare: ui.pivot }) }, "棚から外す")
+      : h("button", { title: "棚に残し、コードが変わるたびに数え直します（.adhuc/views.json に保存）", onclick: () => vscode.postMessage({ type: "saveView", compare: ui.pivot, title: f ? M.featureLabel(f) : v ? v.title : ui.pivot }) }, "棚に保存");
   }
 
   function drawSigil(canvas, cells, odd) {
@@ -662,7 +719,7 @@
     if (u.kind === "file") return [`フォルダー ${u.path.includes("/") ? u.path.slice(0, u.path.lastIndexOf("/")) : "（最上位）"} にあるファイル`];
     const out = [`${where(u.path)} の関数${u.parent >= 0 ? `（${M.unitLabel(model.units[u.parent])} の中）` : ""}`];
     const near = mapNeighbours(u);
-    if (near.length) out.push(`書き方の似た関数 ${near.length} 個と線で結ばれています（右の並べ方ほど近づきます）`);
+    if (near.length) out.push(`書き方の似た関数 ${near.length} 個と線で結ばれています（並べ方を「書き方の近さ」に寄せるほど近づきます）`);
     else out.push("書き方の似た関数がないため、ファイルの近くに留まります");
     return out;
   }
@@ -766,15 +823,15 @@
         h("button", { class: "link strong", onclick: () => go("unit", { unit: u.id }) }, M.unitLabel(u)),
         h("div", { class: "item-where" }, where(u.path, u.line), " · ", h("button", { class: "link", onclick: () => openFile(u.path, u.line) }, "開く")),
         h("div", { class: "meta" }, `${u.stmts.length} 文 · 入れ子 ${u.depth}`),
-        h("div", { class: "chips" }, list.slice(0, 24).map((f) => chip(f))),
+        list.length ? h("div", { class: "chips" }, list.slice(0, 24).map((f) => chip(f))) : h("p", { class: "empty" }, "なし（使っている要素は、すべてもう片方にもあります）"),
       );
     return h(
       "article",
       { class: "details" },
       backButton(),
       h("header", {}, h("h2", {}, "書き方が似ている 2 つの関数"), h("span", { class: "meta" }, `共通度 ${Math.round(s * 100)}%`)),
-      h("p", { class: "lead" }, `${M.unitLabel(a)} と ${M.unitLabel(b)} は、書き方の要素 ${shared.length} 個が共通しています。`),
-      h("p", { class: "desc" }, "書き方の近さは、呼び出し・代入・構文と観測の結果から数えています（珍しい要素ほど重く数えます）。同じ役割かどうかは、コードを見て判断してください。"),
+      h("p", { class: "lead" }, `${M.unitLabel(a)}（${where(a.path)}）と ${M.unitLabel(b)}（${where(b.path)}）は、書き方の要素 ${shared.length} 個が共通しています。`),
+      h("p", { class: "desc" }, "書き方の近さは、使っている呼び出しや代入、構文、観測の結果を数えて比べています（ほかであまり使われないものが一致するほど、近いとみなします）。同じ役割かどうかは、コードを見て判断してください。"),
       h("h4", { class: "sub" }, `共通している書き方（${shared.length} 個）`),
       h("div", { class: "chips" }, shared.slice(0, 40).map((f) => chip(f))),
       h("h4", { class: "sub" }, "片方にだけある書き方"),
@@ -907,7 +964,7 @@
         ob.logs && ob.logs.length ? h("details", { class: "logs" }, h("summary", {}, `print 出力（${ob.logs.length}）`), h("pre", {}, ob.logs.join("\n"))) : null,
         h("p", { class: "facts", title: "観測が一覧で確認したファイル数と、中身まで読んだファイル数です。対象範囲を示す情報で、成否の判定ではありません" }, facts.join(" · ")),
         ob.path ? h("p", { class: "facts" }, h("button", { class: "link", title: ob.path, onclick: () => vscode.postMessage({ type: "openObserver", path: ob.path }) }, "観測プログラムを開く")) : null,
-        ob.source === "project" ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "実行の許可を取り消す")) : null,
+        ob.source === "project" && !tour ? h("p", { class: "facts" }, h("button", { class: "link", onclick: () => vscode.postMessage({ type: "disallowProject" }) }, "実行の許可を取り消す")) : null,
       ),
     );
   }
@@ -987,7 +1044,7 @@
         h(
           "button",
           { class: `tile pending ${ui.panel === "project" ? "on" : ""}`, title: "このリポジトリに含まれる観測です。クリックして確認・許可できます", onclick: () => go("project", null, "root") },
-          h("span", { class: "tile-title" }, trusted ? "未許可の観測" : "実行しない観測（制限モード）"),
+          h("span", { class: "tile-title" }, trusted ? "許可待ちの観測" : "実行しない観測（制限モード）"),
           h("span", { class: "tile-value" }, fmt(n), h("span", { class: "unit" }, "個")),
         ),
       );
@@ -1040,6 +1097,11 @@
 
   function renderLegend() {
     if (!legendEl) return;
+    if (tour) {
+      legendEl.className = "legend closed";
+      legendEl.replaceChildren();
+      return;
+    }
     const close = () => {
       ui.legend = false;
       persist();
@@ -1058,7 +1120,7 @@
       h(
         "ul",
         {},
-        row("●", "星：関数。大きいほど文が多く、周りの細い輪が多いほど入れ子が深い"),
+        row("●", "星：関数。大きいほど文が多く、周りの細い輪が多いほど入れ子（if や for の重なり）が深い"),
         row("○", "小さな円：TypeScript / JavaScript のファイル"),
         row("◇", "ひし形：そのほかのファイル（中の関数は読まず、ファイル単位）"),
         row("■", "色：フォルダー。同じフォルダーは同じ色"),
@@ -1073,6 +1135,268 @@
   function renderCaption() {
     if (!captionEl) return;
     captionEl.textContent = PLACE_CAPTION.find(([t]) => ui.place < t)[1];
+  }
+
+  // ---- the tour ------------------------------------------------------------------
+  //
+  // A small Todo app growing in stages, observed by the real engine (the
+  // extension runs it on media/tour.txt). The page shows the sample as it
+  // shows any project — map, overview, comparison, shelf — and a card says
+  // what to look at. Numbers and names in the card are read from what was
+  // counted; a sentence that tells the sample's story is said only when the
+  // count agrees with it. Leaving the tour brings back the user's project.
+
+  let tour = null;
+  let tourWanted = false; // asked for, waiting for the extension
+  let tourError = "";
+  let formNext = false; // the next project map is shown taking shape
+  let tourTimers = [];
+
+  const tourUnits = (i) => tour.models[i].units.filter((u) => u.kind !== "file" && u.stmts.length);
+  const tourRule = (i) => tour.finds[i].find((d) => d.type === "rule");
+  const tourPair = (i) => tour.finds[i].find((d) => d.type === "similar");
+  const tourDiff = (from, to) => M.changes(tour.snaps[from], tour.snaps[to]);
+  const named = (list, name) => list.length === 1 && list[0] === name;
+
+  const TOUR = [
+    {
+      stage: 0,
+      place: 0.5,
+      title: "コードが星図になる",
+      text: () => [
+        `AI に Todo アプリを作ってもらったところです。星の 1 つ 1 つが関数（ひとまとまりの処理）で、いまは ${tourUnits(0).length} 個。中身が多い関数ほど大きく、同じファイルの関数は寄り集まります。`,
+        "小さな円は JavaScript のファイル、ひし形はそのほかのファイル（ここでは HTML）です。",
+      ],
+    },
+    {
+      stage: 1,
+      since: 0,
+      place: 0.5,
+      spot: ".side .changes",
+      title: "変わったところに輪が付く",
+      text: () => {
+        const f = tourDiff(0, 1).functions;
+        return [`保存と編集を頼んだあとです。新しくできた関数 ${f.added.length} 個に実線、書き換わった関数 ${f.changed.length} 個に点線の輪が付きました。右には、前に見たときからの変化がまとまります。`];
+      },
+    },
+    {
+      stage: 1,
+      since: 0,
+      panel: () => {
+        const r = tourRule(1);
+        return r ? { panel: "compare", pivot: r.pivot.id, column: r.with.id } : { panel: "home" };
+      },
+      spot: ".side tr.site.odd .place",
+      title: "いつもと違うところに気付く",
+      text: () => {
+        const r = tourRule(1);
+        if (!r) return ["このコードでは、ほかと違う書き方は見つかりませんでした。"];
+        const ex = r.exceptions.map((st) => M.unitLabel(tour.models[1].units[st.unit]));
+        const out = [[code(M.featureLabel(r.pivot)), " のあとに ", code(M.featureLabel(r.with)), ` があるのは ${r.n} か所中 ${r.held} か所。ないのは ${ex.join("、")} だけです（星図と表で黄色いところ）。`]];
+        if (named(ex, "toggleTodo") && r.with.id === "call:saveTodos") out.push("コードを開くと、チェックを付ける処理だけ保存していませんでした（リロードすると元に戻ります）。動作確認では見落としやすい違いも、数えると見えてきます。");
+        out.push("Adhuc は数えるだけで、良し悪しは決めません。");
+        return out;
+      },
+    },
+    {
+      stage: 2,
+      since: 1,
+      place: 1,
+      glide: true,
+      spot: '.side .find[data-type="similar"]',
+      overlay: () => {
+        const d = tourPair(2);
+        return d ? { kind: "pair", units: new Map([[d.a.index, { w: 1 }], [d.b.index, { w: 1 }]]) } : null;
+      },
+      title: "似た書き方は引き寄せ合う",
+      text: () => {
+        const d = tourPair(2);
+        if (!d) return ["上の「並べ方」を「書き方の近さ」に寄せると、書き方の似た関数どうしが近づきます。"];
+        const other = d.a.path.includes("/") ? d.a : d.b, base = other === d.a ? d.b : d.a;
+        return [`アーカイブ機能を頼むと、別のフォルダー（別の色）に ${M.unitLabel(base)} とよく似た ${M.unitLabel(other)} ができました（共通度 ${Math.round(d.s * 100)}%）。上の「並べ方」を「書き方の近さ」に寄せると、似た関数はフォルダーを越えて近づき、線で結ばれます。`];
+      },
+    },
+    {
+      stage: 3,
+      since: 0,
+      place: 0.5,
+      glide: true,
+      spot: ".side .changes",
+      title: "最初と比べる",
+      text: () => {
+        const f = tourDiff(0, 3).functions;
+        const rest = tour.finds[3].length;
+        const fixed = !tourRule(3) && tourDiff(2, 3).functions.changed.some((x) => x.id === "app.js::toggleTodo") && !tourPair(3);
+        return [
+          `直してもらったあとを、最初の Todo アプリと比べています。関数の追加 ${f.added.length}・変更 ${f.changed.length}・削除 ${f.removed.length}。`,
+          fixed && tour.models[3].unitById.has("view.js::renderList") ? "チェックを付ける処理にも保存が入り、よく似ていた 2 つの処理は、共通の renderList を使う形にまとまりました。" : "",
+          rest ? `数えて気になるところは ${rest} 件です。` : "数えて気になるところは、なくなりました。",
+        ];
+      },
+    },
+    {
+      stage: 4,
+      since: 3,
+      place: 0.5,
+      panel: () => ({ panel: "lens", lens: "saving" }),
+      spot: ".shelf .tile.on",
+      title: "見たいことは、観測として足せる",
+      text: () => {
+        const ob = tour.stages[4].report.observers.find((o) => o.id === "saving");
+        const m = ob && ob.status === "ok" ? ob.observations.find((o) => o.kind === "metric") : null;
+        return [
+          `「保存している場所をいつでも見たい」と頼むと、AI が小さな観測プログラムを書き、下の棚に加わりました${m ? `（${m.value} ${m.unit}）` : ""}。星図では、その場所のある関数が光ります。`,
+          "観測には見つけたいことを書くだけで、星図での見せ方は Adhuc が受け持ちます。棚の「＋」から、AI への依頼文を作れます。",
+        ];
+      },
+    },
+    {
+      stage: 4,
+      place: 0.5,
+      final: true,
+      title: "あなたのコードを眺める",
+      text: () => [
+        "あなたのプロジェクトも、同じように数えています。右の「気になるところ」や、大きな星から眺めてみてください。",
+        "星を押すと詳しく見られ、ダブルクリックでコードが開きます。ホイールで拡大、下の棚の観測を押すと星図に重なります。",
+        "コードを変えてから開くと、変わった星に輪が付きます。このツアーは、閉じたあとも上の「使い方」からまた見られます。",
+      ],
+    },
+  ];
+
+  function requestTour() {
+    if (tour || tourWanted) return;
+    tourWanted = true;
+    tourError = "";
+    api.postMessage({ type: "tour" });
+    render();
+  }
+
+  function startTour(data) {
+    tourWanted = false;
+    if (tour) return;
+    if (data.error || !data.stages || data.stages.length < 5) {
+      tourError = data.error || "サンプルを観測できませんでした";
+      render();
+      return;
+    }
+    const models = data.stages.map((s) => M.build(s.report));
+    const finds = models.map((m) => M.discoveries(m, { limit: 24 }));
+    tour = {
+      stages: data.stages,
+      models,
+      finds,
+      snaps: models.map((m, i) => M.snapshot(m, data.stages[i].report, { found: finds[i], views: [], at: 0 })),
+      step: -1,
+      shown: -1,
+      queue: [],
+      real: { state, model, found, counting, diff, snap, baseline, here: here(), place: ui.place, legend: ui.legend, stack, expanded: ui.expanded },
+    };
+    api.postMessage({ type: "tourShown" });
+    showTip(null);
+    ensureMap();
+    map.reset();
+    showStep(0);
+  }
+
+  function showStep(k) {
+    for (const t of tourTimers) clearTimeout(t);
+    tourTimers = [];
+    const s = TOUR[k];
+    const i = s.stage;
+    tour.step = k;
+    state = { type: "state", running: false, generation: -1 - i, report: tour.stages[i].report, views: [], project: { permission: "allowed", trusted: true } };
+    model = tour.models[i];
+    found = tour.finds[i];
+    counting = false;
+    snap = tour.snaps[i];
+    baseline = s.since === undefined ? null : tour.snaps[s.since];
+    diff = M.changes(baseline, snap);
+    ui.expanded = new Set();
+    ui.all = false;
+    if (!s.glide) ui.place = s.place === undefined ? ui.place : s.place;
+    if (tour.shown !== i) {
+      tour.shown = i;
+      map.setModel(model, { place: ui.place, animate: true });
+    } else if (!s.glide) map.setPlace(ui.place);
+    const p = s.panel ? s.panel() : { panel: "home" };
+    go(p.panel, Object.assign({ lens: null, pivot: null, column: null, unit: null, pair: null, match: null }, p), "root");
+    // Moving the slider is shown, once the new stars are in place.
+    if (s.glide && s.place !== ui.place) tourTimers.push(setTimeout(() => glidePlace(s.place), 1200));
+  }
+
+  function glidePlace(target) {
+    const from = ui.place;
+    const start = performance.now();
+    const stepAt = tour.step;
+    const frame = (now) => {
+      if (!tour || tour.step !== stepAt) return;
+      const p = Math.min(1, (now - start) / 1800);
+      ui.place = from + (target - from) * (p < 0.5 ? 2 * p * p : 1 - Math.pow(2 - 2 * p, 2) / 2);
+      const slider = document.querySelector(".placer input.place");
+      if (slider) slider.value = String(Math.round(ui.place * 100));
+      renderCaption();
+      map.setPlace(ui.place, { animate: true });
+      if (p < 1) requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function endTour() {
+    if (!tour) return;
+    for (const t of tourTimers) clearTimeout(t);
+    const r = tour.real;
+    const queue = tour.queue;
+    tour = null;
+    ({ state, model, found, counting, diff, snap, baseline, stack } = r);
+    Object.assign(ui, r.here, { place: r.place, legend: r.legend === undefined ? false : r.legend, expanded: r.expanded, all: false });
+    map.reset();
+    // The user's own map takes shape in front of them.
+    if (model) map.setModel(model, { place: ui.place, animate: true });
+    else formNext = true;
+    shownAt = Date.now();
+    refreshChanges();
+    // Only the newest report waiting in the queue matters (and what came after it).
+    const last = queue.map((m) => m.type === "state" && !!m.report && !m.same).lastIndexOf(true);
+    queue.forEach((m, i) => (m.type === "state" && i < last ? null : receive(m)));
+    persist();
+    render();
+  }
+
+  // The card sits at the top of the side panel, so the map stays in full view.
+  function tourCard() {
+    const k = tour.step;
+    const s = TOUR[k];
+    const request = tour.stages[s.stage].request;
+    return h(
+      "section",
+      { class: "tour-card", "aria-live": "polite" },
+      h("header", {}, h("span", { class: "tour-count" }, `使い方 ${k + 1} / ${TOUR.length}`), h("span", { class: "spacer" }), h("button", { class: "link", title: "ツアーを終えて、自分のプロジェクトに戻ります（Esc）", onclick: endTour }, "スキップ")),
+      h("h3", {}, s.title),
+      s.final ? null : h("p", { class: "tour-request" }, h("span", { class: "tour-request-label" }, "AI への依頼"), `「${request}」`),
+      h("div", { class: "tour-text" }, s.text().filter(Boolean).map((t) => h("p", {}, t))),
+      h("div", { class: "tour-dots", "aria-hidden": "true" }, TOUR.map((_, i) => h("span", { class: i === k ? "on" : i < k ? "done" : "" }))),
+      h(
+        "div",
+        { class: "actions" },
+        k > 0 ? h("button", { class: "secondary", onclick: () => showStep(k - 1) }, "戻る") : null,
+        s.final ? h("button", { onclick: endTour }, "自分のコードを見る") : h("button", { onclick: () => showStep(k + 1) }, "次へ"),
+      ),
+    );
+  }
+
+  // What the step is about glows, and is scrolled into view below the card.
+  function renderTour() {
+    const s = tour && TOUR[tour.step];
+    const spot = s && s.spot && document.querySelector(s.spot);
+    if (!spot) return;
+    spot.classList.add("tour-spot");
+    const side = spot.closest(".side");
+    const card = side && side.querySelector(".tour-card");
+    if (!card) return spot.scrollIntoView({ block: "nearest" });
+    const top = spot.getBoundingClientRect().top - card.getBoundingClientRect().bottom - 12;
+    const bottom = spot.getBoundingClientRect().bottom - side.getBoundingClientRect().bottom + 12;
+    if (top < 0) side.scrollTop += top;
+    else if (bottom > 0) side.scrollTop += Math.min(bottom, top);
   }
 
   // ---- page ---------------------------------------------------------------------
@@ -1119,11 +1443,12 @@
       h("div", { class: "brand", title: "概要へ", onclick: () => go("home", null, "root") }, h("h1", {}, "Adhuc"), h("span", { class: "tagline" }, "コードを、みせものに。")),
       h("span", { class: "spacer" }),
       report ? h("label", { class: "placer" }, h("span", { class: "placer-name" }, "並べ方"), h("span", {}, "書かれた場所"), slider, h("span", {}, "書き方の近さ")) : null,
-      h("span", { class: "meta running" }, state.running ? "観測中…" : ""),
+      h("span", { class: "meta running" }, state.running && !tour ? "観測中…" : ""),
+      tour ? null : h("button", { class: "secondary", title: "小さな Todo アプリが育つ様子で、Adhuc の見方を紹介します（1 分ほど）", disabled: tourWanted, onclick: requestTour }, tourWanted ? "準備中…" : "使い方"),
       h("button", { class: "secondary", title: "拡大・移動した星図を、全体が収まる位置に戻します", onclick: () => map && map.fit() }, "全体表示"),
-      h("button", { class: "secondary", title: "今のコードを読み直して、星図と結果を最新にします（ふだんはファイルの保存で自動）", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),
+      tour ? null : h("button", { class: "secondary", title: "今のコードを読み直して、星図と結果を最新にします（ふだんはファイルの保存で自動）", onclick: () => vscode.postMessage({ type: "refresh" }) }, "再観測"),
     );
-    const error = state.error ? h("pre", { class: "error banner" }, state.error) : null;
+    const error = state.error ? h("pre", { class: "error banner" }, state.error) : tourError ? h("pre", { class: "error banner" }, `使い方のツアーを準備できませんでした：${tourError}`) : null;
     if (!report) {
       app.replaceChildren(header, error || "", h("p", { class: "empty" }, state.running ? "観測中…" : "まだ観測していません"));
       return;
@@ -1144,8 +1469,8 @@
 
     ensureMap();
     const key = keyOf(here());
-    const aside = h("aside", { class: "side", "data-key": key }, side);
-    const stage = h("div", { class: "stage" }, h("main", { class: "home" }, h("section", { class: "map-area" }, mapHost), aside));
+    const aside = h("aside", { class: "side", "data-key": key }, tour ? tourCard() : null, side);
+    const stage = h("div", { class: "stage" }, h("main", { class: "home" + (tour ? " touring" : "") }, h("section", { class: "map-area" }, mapHost), aside));
     const bar = shelf(report);
     app.replaceChildren(header, error || "", stage, bar);
     aside.scrollTop = scrolls.get(key) || 0;
@@ -1162,6 +1487,7 @@
     map.setOverlay(overlayFor());
     map.setMarks(marksFor());
     map.select(ui.panel === "unit" && unitOf(ui.unit) ? unitOf(ui.unit).index : null);
+    renderTour();
   }
 
   function scopeText(report) {
@@ -1182,6 +1508,7 @@
   // while it is shown. A long pause before that starts a new visit: the
   // extension then compares with what was seen before the pause.
   function touched() {
+    if (tour) return;
     const now = Date.now();
     if (lastTouch && now - lastTouch > VISIT_GAP_MS) vscode.postMessage({ type: "visit" });
     lastTouch = now;
@@ -1196,6 +1523,14 @@
 
   // Left / right walk the shelf, like a home screen; Escape goes back.
   window.addEventListener("keydown", (ev) => {
+    if (tour && !ev.target.closest("input, textarea")) {
+      if (ev.key === "Escape") endTour();
+      else if (ev.key === "ArrowRight" && tour.step < TOUR.length - 1) showStep(tour.step + 1);
+      else if (ev.key === "ArrowLeft" && tour.step > 0) showStep(tour.step - 1);
+      else return;
+      ev.preventDefault();
+      return;
+    }
     if (!state || !state.report || ev.target.closest("input, textarea")) return;
     if (ev.key === "Escape") return back();
     if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
@@ -1206,8 +1541,15 @@
     ev.preventDefault();
   });
 
-  window.addEventListener("message", (ev) => {
-    const msg = ev.data;
+  window.addEventListener("message", (ev) => receive(ev.data));
+
+  function receive(msg) {
+    if (msg.type === "startTour") return requestTour();
+    if (msg.type === "tourData") return startTour(msg);
+    if (tour && (msg.type === "state" || msg.type === "baseline" || msg.type === "show")) {
+      tour.queue.push(msg);
+      return;
+    }
     if (msg.type === "show") {
       go(msg.panel || "project", null, "root");
       return;
@@ -1228,26 +1570,31 @@
       model = M.build(msg.report);
       shownAt = Date.now();
       ensureMap();
-      map.setModel(model, { place: ui.place });
+      map.setModel(model, { place: ui.place, animate: formNext });
+      formNext = false;
       // Counting discoveries is the slow part on large projects: the map is
       // drawn first, and the list follows on the next turn.
+      // (The tour may have started meanwhile: the count then waits with the
+      // rest of the project until the tour ends.)
       const mine = model;
       counting = true;
       setTimeout(() => {
-        if (model !== mine) return;
+        const away = tour && tour.real;
+        if ((away ? away.model : model) !== mine) return;
+        let list = [];
         try {
-          found = M.discoveries(model, { limit: 24 });
+          list = M.discoveries(mine, { limit: 24 });
         } catch (e) {
-          found = [];
           console.error("Adhuc: counting discoveries failed", e);
-        } finally {
-          counting = false;
-          refreshChanges();
-          render();
         }
+        if (away) return Object.assign(away, { found: list, counting: false });
+        found = list;
+        counting = false;
+        refreshChanges();
+        render();
       }, 30);
     } else if (viewsChanged) refreshChanges();
     render();
-  });
-  vscode.postMessage({ type: "ready" });
+  }
+  api.postMessage({ type: "ready" });
 })();

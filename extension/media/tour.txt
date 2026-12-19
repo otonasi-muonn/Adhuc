@@ -1,0 +1,355 @@
+# The small Todo app of Adhuc's tour, as it grows. Each stage writes only the
+# files it changes; the others stay as they were. "=== <request>" starts a
+# stage, "--- <path>" a file. The extension writes each stage to a temporary
+# folder and observes it with the real engine, so everything the tour shows is
+# computed, not drawn. test/tour.test.js checks that what the tour says about
+# this code is what Adhuc finds in it.
+
+=== Todo アプリを作って
+--- index.html
+<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="UTF-8"><title>Todo</title></head>
+<body>
+  <form id="add"><input name="text"><button>追加</button></form>
+  <ul id="list"></ul>
+  <p id="count"></p>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
+--- app.js
+const todos = [];
+
+export function addTodo(text) {
+  todos.push({ id: Date.now(), text, done: false });
+  render();
+}
+
+export function removeTodo(id) {
+  const index = todos.findIndex((todo) => todo.id === id);
+  todos.splice(index, 1);
+  render();
+}
+
+export function toggleTodo(id) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.done = !todo.done;
+  render();
+}
+
+function render() {
+  const list = document.querySelector("#list");
+  list.innerHTML = "";
+  for (const todo of todos) {
+    const item = document.createElement("li");
+    item.textContent = todo.text;
+    item.classList.toggle("done", todo.done);
+    item.addEventListener("click", () => toggleTodo(todo.id));
+    list.append(item);
+  }
+  document.querySelector("#count").textContent = `${todos.length} 件`;
+}
+
+document.querySelector("#add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = event.target.elements.text;
+  addTodo(input.value);
+  input.value = "";
+});
+
+=== リロードしても消えないようにして。編集と「完了を消す」も
+--- storage.js
+const KEY = "todos";
+
+export function saveTodos(todos) {
+  localStorage.setItem(KEY, JSON.stringify(todos));
+}
+
+export function loadTodos() {
+  const saved = localStorage.getItem(KEY);
+  return saved ? JSON.parse(saved) : [];
+}
+--- app.js
+import { loadTodos, saveTodos } from "./storage.js";
+
+const todos = loadTodos();
+
+export function addTodo(text) {
+  todos.push({ id: Date.now(), text, done: false });
+  render();
+  saveTodos(todos);
+}
+
+export function editTodo(id, text) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.text = text;
+  render();
+  saveTodos(todos);
+}
+
+export function removeTodo(id) {
+  const index = todos.findIndex((todo) => todo.id === id);
+  todos.splice(index, 1);
+  render();
+  saveTodos(todos);
+}
+
+export function toggleTodo(id) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.done = !todo.done;
+  render();
+}
+
+export function clearDone() {
+  for (let i = todos.length - 1; i >= 0; i--) {
+    if (todos[i].done) todos.splice(i, 1);
+  }
+  render();
+  saveTodos(todos);
+}
+
+function render() {
+  const list = document.querySelector("#list");
+  list.innerHTML = "";
+  for (const todo of todos) {
+    const item = document.createElement("li");
+    item.textContent = todo.text;
+    item.classList.toggle("done", todo.done);
+    item.addEventListener("click", () => toggleTodo(todo.id));
+    item.addEventListener("dblclick", () => editTodo(todo.id, prompt("編集", todo.text)));
+    list.append(item);
+  }
+  document.querySelector("#count").textContent = `${todos.length} 件`;
+}
+
+document.addEventListener("DOMContentLoaded", render);
+document.querySelector("#add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = event.target.elements.text;
+  addTodo(input.value);
+  input.value = "";
+});
+
+=== 終わったものを「アーカイブ」に移して、別に表示して
+--- index.html
+<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="UTF-8"><title>Todo</title></head>
+<body>
+  <form id="add"><input name="text"><button>追加</button></form>
+  <ul id="list"></ul>
+  <p id="count"></p>
+  <button id="archive-done">終わったものをアーカイブへ</button>
+  <ul id="archive"></ul>
+  <p id="archive-count"></p>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
+--- archive/archive.js
+import { saveTodos } from "../storage.js";
+
+const archived = [];
+
+export function archiveDone(todos) {
+  for (const todo of todos.filter((todo) => todo.done)) {
+    archived.push(todo);
+    todos.splice(todos.indexOf(todo), 1);
+  }
+  renderArchive();
+  saveTodos(todos);
+}
+
+export function renderArchive() {
+  const list = document.querySelector("#archive");
+  list.innerHTML = "";
+  for (const todo of archived) {
+    const item = document.createElement("li");
+    item.textContent = todo.text;
+    item.classList.toggle("done", todo.done);
+    list.append(item);
+  }
+  document.querySelector("#archive-count").textContent = `${archived.length} 件`;
+}
+
+document.addEventListener("DOMContentLoaded", renderArchive);
+--- app.js
+import { loadTodos, saveTodos } from "./storage.js";
+import { archiveDone } from "./archive/archive.js";
+
+const todos = loadTodos();
+
+export function addTodo(text) {
+  todos.push({ id: Date.now(), text, done: false });
+  render();
+  saveTodos(todos);
+}
+
+export function editTodo(id, text) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.text = text;
+  render();
+  saveTodos(todos);
+}
+
+export function removeTodo(id) {
+  const index = todos.findIndex((todo) => todo.id === id);
+  todos.splice(index, 1);
+  render();
+  saveTodos(todos);
+}
+
+export function toggleTodo(id) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.done = !todo.done;
+  render();
+}
+
+export function clearDone() {
+  for (let i = todos.length - 1; i >= 0; i--) {
+    if (todos[i].done) todos.splice(i, 1);
+  }
+  render();
+  saveTodos(todos);
+}
+
+function render() {
+  const list = document.querySelector("#list");
+  list.innerHTML = "";
+  for (const todo of todos) {
+    const item = document.createElement("li");
+    item.textContent = todo.text;
+    item.classList.toggle("done", todo.done);
+    item.addEventListener("click", () => toggleTodo(todo.id));
+    item.addEventListener("dblclick", () => editTodo(todo.id, prompt("編集", todo.text)));
+    list.append(item);
+  }
+  document.querySelector("#count").textContent = `${todos.length} 件`;
+}
+
+document.addEventListener("DOMContentLoaded", render);
+document.querySelector("#add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = event.target.elements.text;
+  addTodo(input.value);
+  input.value = "";
+});
+document.querySelector("#archive-done").addEventListener("click", () => archiveDone(todos));
+
+=== チェックしたものが保存されないので直して。似た処理はまとめて
+--- index.html
+<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="UTF-8"><title>Todo</title></head>
+<body>
+  <form id="add"><input name="text"><button>追加</button></form>
+  <ul id="list"></ul>
+  <p id="list-count"></p>
+  <button id="archive-done">終わったものをアーカイブへ</button>
+  <ul id="archive"></ul>
+  <p id="archive-count"></p>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
+--- view.js
+export function renderList(selector, todos, onClick) {
+  const list = document.querySelector(selector);
+  list.innerHTML = "";
+  for (const todo of todos) {
+    const item = document.createElement("li");
+    item.textContent = todo.text;
+    item.classList.toggle("done", todo.done);
+    if (onClick) item.addEventListener("click", () => onClick(todo));
+    list.append(item);
+  }
+  document.querySelector(`${selector}-count`).textContent = `${todos.length} 件`;
+}
+--- archive/archive.js
+import { saveTodos } from "../storage.js";
+import { renderList } from "../view.js";
+
+const archived = [];
+
+export function archiveDone(todos) {
+  for (const todo of todos.filter((todo) => todo.done)) {
+    archived.push(todo);
+    todos.splice(todos.indexOf(todo), 1);
+  }
+  renderArchive();
+  saveTodos(todos);
+}
+
+export function renderArchive() {
+  renderList("#archive", archived);
+}
+
+document.addEventListener("DOMContentLoaded", renderArchive);
+--- app.js
+import { loadTodos, saveTodos } from "./storage.js";
+import { archiveDone } from "./archive/archive.js";
+import { renderList } from "./view.js";
+
+const todos = loadTodos();
+
+export function addTodo(text) {
+  todos.push({ id: Date.now(), text, done: false });
+  render();
+  saveTodos(todos);
+}
+
+export function editTodo(id, text) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.text = text;
+  render();
+  saveTodos(todos);
+}
+
+export function removeTodo(id) {
+  const index = todos.findIndex((todo) => todo.id === id);
+  todos.splice(index, 1);
+  render();
+  saveTodos(todos);
+}
+
+export function toggleTodo(id) {
+  const todo = todos.find((todo) => todo.id === id);
+  todo.done = !todo.done;
+  render();
+  saveTodos(todos);
+}
+
+export function clearDone() {
+  for (let i = todos.length - 1; i >= 0; i--) {
+    if (todos[i].done) todos.splice(i, 1);
+  }
+  render();
+  saveTodos(todos);
+}
+
+function render() {
+  renderList("#list", todos, (todo) => toggleTodo(todo.id));
+}
+
+document.addEventListener("DOMContentLoaded", render);
+document.querySelector("#add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = event.target.elements.text;
+  addTodo(input.value);
+  input.value = "";
+});
+document.querySelector("#archive-done").addEventListener("click", () => archiveDone(todos));
+
+=== Todo を保存している場所を、いつでも見られるようにして
+--- .adhuc/observers/saving.star
+title = "保存している場所"
+description = "saveTodos(...) を呼んでいる行。Todo の変更が保存されているかを、いつでも見られるように。"
+
+def observe():
+    items = []
+    for path in files("*.js"):
+        for i, line in enumerate(read(path).splitlines()):
+            if "saveTodos(" in line and not line.strip().startswith("export function"):
+                items.append({"label": line.strip(), "path": path, "line": i + 1})
+    return [
+        {"kind": "metric", "label": "保存している場所", "value": len(items), "unit": "か所"},
+        {"kind": "items", "label": "保存している行", "items": items},
+    ]

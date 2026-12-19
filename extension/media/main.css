@@ -40,11 +40,16 @@ button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-off
 .empty, .note { color: var(--muted); font-size: 0.9em; margin: 4px 0; }
 
 /* ---- header ---- */
-.top { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); flex: none; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 0; border-bottom: 1px solid var(--border); flex: none; }
 .brand { display: flex; align-items: baseline; gap: 12px; cursor: pointer; }
 .placer { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 0.85em; white-space: nowrap; }
 .placer input.place { width: 120px; accent-color: var(--glow); }
 .placer-name { color: var(--vscode-foreground); margin-right: 4px; }
+.top button { flex: none; white-space: nowrap; }
+.tagline { white-space: nowrap; }
+/* A panel beside the explorer is narrow: keep the controls on one line, and let the tagline and the slider's name go first. */
+@media (max-width: 860px) { .tagline { display: none; } }
+@media (max-width: 640px) { .placer-name { display: none; } .placer input.place { width: 80px; } }
 
 /* ---- the map's key and the slider's caption ---- */
 .legend { position: absolute; left: 8px; top: 8px; max-width: min(340px, calc(100% - 16px)); padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--vscode-editor-background) 88%, transparent); border: 1px solid var(--border); font-size: 0.85em; z-index: 1; }
@@ -71,6 +76,8 @@ canvas.map { display: block; outline: none; cursor: grab; }
   .home { grid-template-columns: 1fr; height: auto; }
   .map-holder { height: min(70vw, 60vh); flex: none; }
   .side { overflow: visible; }
+  /* The side falls below the map: during the tour the map gives up some height, so the card and its buttons fit. */
+  .touring .map-holder { height: min(48vw, 40vh); }
 }
 
 .tip {
@@ -146,10 +153,20 @@ details.evidence[open] > summary { margin-bottom: 6px; }
 .finds { list-style: none; padding: 0; margin: 0; }
 .find { padding: 8px 10px; margin: 0 0 6px; border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; background: var(--card); }
 .find:hover { border-color: var(--glow); }
+/* A card opens a closer look: say so with a chevron. */
+.find { position: relative; padding-right: 24px; }
+.find::after { content: "›"; position: absolute; right: 9px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 1.3em; }
+.find:hover::after { color: var(--glow); }
 .find-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .find-body { margin-top: 4px; font-size: 0.85em; color: var(--muted); line-height: 1.5; }
 .find-body .link { font-size: inherit; }
 .link.strong { font-weight: 600; }
+.find-title .in { color: var(--muted); font-size: 0.85em; }
+.tally { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-right: 8px; vertical-align: middle; max-width: 100%; }
+.tally .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--vscode-foreground); opacity: 0.55; }
+.tally .dot.odd { background: none; border: 1.5px solid var(--glow); opacity: 1; box-sizing: border-box; }
+.tally-bar { display: inline-block; width: 80px; height: 7px; border-radius: 4px; background: color-mix(in srgb, var(--vscode-foreground) 45%, transparent); overflow: hidden; direction: rtl; }
+.tally-odd { display: block; height: 100%; background: var(--glow); }
 .back { margin-bottom: 8px; font-size: 0.9em; }
 
 /* ---- comparison ---- */
@@ -252,3 +269,20 @@ pre.banner { padding: 8px; border: 1px solid var(--vscode-inputValidation-errorB
 .tile.pending { border-style: dashed; border-color: var(--accent); }
 .tile.pending .tile-title { color: var(--accent); }
 .actions { display: flex; gap: 8px; margin-top: 14px; }
+
+/* ---- the tour ---- */
+.tour-card { position: sticky; top: 0; z-index: 3; margin: 0 0 14px; padding: 10px 14px 12px; border-radius: 10px; background: var(--vscode-editor-background); border: 1px solid color-mix(in srgb, var(--glow) 70%, var(--border)); box-shadow: 0 6px 18px color-mix(in srgb, var(--vscode-editor-background) 85%, transparent); line-height: 1.6; }
+.tour-card header { display: flex; align-items: center; gap: 8px; }
+.tour-count { color: var(--glow); font-size: 0.85em; letter-spacing: 0.04em; }
+.tour-card h3 { margin: 4px 0 6px; font-size: 1.15em; }
+.tour-card p { margin: 6px 0; }
+.tour-request { color: var(--muted); font-size: 0.9em; }
+.tour-request-label { display: inline-block; margin-right: 6px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; font-size: 0.85em; }
+.tour-dots { display: flex; gap: 6px; margin-top: 10px; }
+.tour-dots span { width: 7px; height: 7px; border-radius: 50%; background: var(--border); }
+.tour-dots span.done { background: color-mix(in srgb, var(--glow) 45%, transparent); }
+.tour-dots span.on { background: var(--glow); }
+.tour-card .actions { margin-top: 10px; justify-content: flex-end; }
+.tour-spot { outline: 2px solid var(--glow); outline-offset: 2px; border-radius: var(--radius); animation: spot 1.8s ease-in-out infinite; }
+@keyframes spot { 50% { box-shadow: 0 0 18px color-mix(in srgb, var(--glow) 55%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .tour-spot { animation: none; } }

@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
+import { observeTour, parseTour, TourStage } from "./tour";
 
 // Shapes produced by `adhuc run` (observation standard v1). The extension only
 // knows shapes, never individual observers.
@@ -333,6 +334,16 @@ export function activate(ctx: vscode.ExtensionContext) {
     vscode.commands.registerCommand("adhuc.setupAgents", () => setupAgents(false)),
     vscode.commands.registerCommand("adhuc.allowProjectObservers", allowProject),
     vscode.commands.registerCommand("adhuc.disallowProjectObservers", disallowProject),
+    vscode.commands.registerCommand("adhuc.tour", () => {
+      if (panel) {
+        panel.reveal();
+        panel.webview.postMessage({ type: "startTour" });
+      } else {
+        tourAsked = true; // said once the webview is ready
+        openPanel();
+      }
+    }),
+    vscode.workspace.registerTextDocumentContentProvider(TOUR_SCHEME, { provideTextDocumentContent: tourFile }),
     vscode.workspace.onDidGrantWorkspaceTrust(() => refresh(false)),
   );
 
@@ -509,11 +520,42 @@ async function refresh(manual: boolean) {
 
 function setState(next: ViewState) {
   state = next;
+  updateStatus();
+  post();
+}
+
+// The status bar says when the code has changed since the user last looked
+// in Adhuc: an invitation to look again. Without the panel there is no
+// structure, so files are compared by their sizes (an edit that keeps a
+// file's size is not seen here; the panel compares functions).
+function updateStatus() {
   const failed = state.report?.observers.filter((o) => o.status === "error").length ?? 0;
   const count = state.report?.observers.length ?? 0;
-  statusItem.text = state.running ? "$(sync~spin) Adhuc" : failed ? `$(eye) Adhuc $(warning) ${failed}` : "$(eye) Adhuc";
-  statusItem.tooltip = state.error ? `Adhuc: ${state.error}` : `Adhuc: ${count} 個の観測${failed ? `（${failed} 個がエラー）` : ""}`;
-  post();
+  const changed = state.report ? filesChangedSinceSeen(state.report) : 0;
+  statusItem.text = state.running ? "$(sync~spin) Adhuc" : `$(eye) Adhuc${changed ? ` $(sparkle) ${changed}` : ""}${failed ? ` $(warning) ${failed}` : ""}`;
+  statusItem.tooltip = state.error
+    ? `Adhuc: ${state.error}`
+    : [`Adhuc: ${count} 個の観測${failed ? `（${failed} 個がエラー）` : ""}`, changed ? `前回 Adhuc で確認したあと、${changed} 個のファイルが追加・削除・変更されました（ファイルの大きさで比べています）。開くと、変わった関数の星に輪が付いています。` : ""].filter(Boolean).join("\n");
+}
+
+function filesChangedSinceSeen(report: Report): number {
+  const seen = loadSeen() as { files?: Record<string, number>; filesTruncated?: boolean } | null;
+  if (!seen?.files || seen.filesTruncated || !report.files) {
+    return 0;
+  }
+  const now = new Map(report.files.map((f) => [f.path, f.size]));
+  let n = 0;
+  for (const [p, size] of now) {
+    if (seen.files[p] !== size) {
+      n++;
+    }
+  }
+  for (const p of Object.keys(seen.files)) {
+    if (!now.has(p)) {
+      n++;
+    }
+  }
+  return n;
 }
 
 // The report (which can hold megabytes of structure) is sent to the webview
@@ -624,16 +666,21 @@ function openPanel() {
   }
 }
 
-async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown }) {
+async function onMessage(msg: { type: string; path?: string; line?: number; compare?: string; title?: string; snapshot?: unknown; stage?: number }) {
   switch (msg.type) {
     case "ready":
       postedGeneration = -1;
       post();
       panel?.webview.postMessage({ type: "baseline", baseline });
+      if (tourAsked || firstTime()) {
+        panel?.webview.postMessage({ type: "startTour" });
+      }
+      tourAsked = false;
       break;
     case "seen":
       if (msg.snapshot && typeof msg.snapshot === "object") {
         storeSeen(msg.snapshot as Snapshot);
+        updateStatus();
       }
       break;
     case "visit":
@@ -643,6 +690,22 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
     case "guideSeen":
       await context.globalState.update("adhuc.guideSeen", true);
       state = { ...state, guide: false };
+      break;
+    case "tour":
+      postTour();
+      break;
+    case "tourShown":
+      // Shown once by itself; after that, only when asked for.
+      await context.globalState.update("adhuc.tourSeen", true);
+      await context.globalState.update("adhuc.guideSeen", true);
+      state = { ...state, guide: false };
+      break;
+    case "openTourFile":
+      if (typeof msg.stage === "number" && msg.path && tourStages()[msg.stage]?.files[msg.path] !== undefined) {
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.from({ scheme: TOUR_SCHEME, path: `/${msg.stage + 1}/${msg.path}` }));
+        const line = Math.max(0, (msg.line ?? 1) - 1);
+        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preview: true, selection: new vscode.Range(line, 0, line, 0) });
+      }
       break;
     case "refresh":
       refresh(true);
@@ -703,6 +766,45 @@ async function onMessage(msg: { type: string; path?: string; line?: number; comp
       break;
     }
   }
+}
+
+// ---- the tour -------------------------------------------------------------------
+//
+// A small Todo app growing in stages (media/tour.txt), observed by the real
+// engine on demand: the tour shows what Adhuc computes, never a drawing of it.
+// It runs by itself once, for someone who has not used Adhuc before (not for
+// users of earlier versions, who know the map), and again whenever asked.
+
+const TOUR_SCHEME = "adhuc-tour";
+let stagesCache: TourStage[] | undefined;
+let tourAsked = false;
+let tourReports: Promise<unknown[]> | undefined;
+
+function firstTime(): boolean {
+  return !context.globalState.get("adhuc.tourSeen") && !context.globalState.get("adhuc.guideSeen");
+}
+
+function tourStages(): TourStage[] {
+  stagesCache ??= parseTour(fs.readFileSync(path.join(context.extensionPath, "media", "tour.txt"), "utf8"));
+  return stagesCache;
+}
+
+async function postTour() {
+  try {
+    const stages = tourStages();
+    tourReports ??= observeTour(enginePath(), stages);
+    const reports = await tourReports;
+    panel?.webview.postMessage({ type: "tourData", stages: stages.map((s, i) => ({ request: s.request, report: reports[i] })) });
+  } catch (e) {
+    tourReports = undefined;
+    panel?.webview.postMessage({ type: "tourData", error: String((e as Error).message ?? e) });
+  }
+}
+
+// The sample's files open read-only, as they were at that stage.
+function tourFile(uri: vscode.Uri): string {
+  const [, stage, ...rest] = uri.path.split("/");
+  return tourStages()[Number(stage) - 1]?.files[rest.join("/")] ?? "";
 }
 
 // ---- saved views ---------------------------------------------------------------

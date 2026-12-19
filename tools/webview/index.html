@@ -9,7 +9,8 @@
     open http://127.0.0.1:8765/tools/webview/?report=report.json
 
   ?light=1 uses light theme colours; ?views=<JSON array> fakes saved views;
-  ?guide=1 opens the map's key as on a first visit; ?baseline=<snapshot.json>
+  ?guide=1 opens the map's key as on a first visit; ?tour=1 starts the tour
+  (tour.json, from tools/webview/tour.js); ?baseline=<snapshot.json>
   is what the user "last looked at" (see tools/webview/snapshot.js).
   Messages the webview sends are logged to the console ("[post] ...").
   Theme colours below are approximations of VS Code's default themes.
@@ -52,6 +53,9 @@ body.vscode-light {
     postMessage: (msg) => {
       window.posted.push(msg);
       console.log("[post]", JSON.stringify(msg));
+      if (msg.type === "tour") {
+        fetch("tour.json").then((r) => r.json()).then((data) => window.postMessage(Object.assign({ type: "tourData" }, data), "*"));
+      }
       if (msg.type === "ready") {
         fetch(params.get("report") || "report.json")
           .then((r) => r.json())
@@ -61,6 +65,7 @@ body.vscode-light {
           });
         const base = params.get("baseline");
         (base ? fetch(base).then((r) => r.json()) : Promise.resolve(null)).then((baseline) => window.postMessage({ type: "baseline", baseline }, "*"));
+        if (params.get("tour")) window.postMessage({ type: "startTour" }, "*");
       }
     },
   });

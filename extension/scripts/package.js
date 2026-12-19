@@ -29,7 +29,8 @@ const ALLOWED = [
   /^images\/icon\.png$/,
   /^media\/(main|model|sim|map)\.js$/,
   /^media\/main\.css$/,
-  /^out\/extension\.js$/,
+  /^media\/tour\.txt$/,
+  /^out\/(extension|tour)\.js$/,
   /^bin\/(win32|darwin|linux)-(x64|arm64)\/adhuc(\.exe)?$/,
 ];
 
