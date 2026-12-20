@@ -1,8 +1,8 @@
 {
   "name": "adhuc",
   "displayName": "Adhuc",
-  "description": "コードを、みせものに。関数を星図のように眺め、いつもと違うところに気付き、知りたいことを「観測」として足せる。— See your code as a star map, notice what is unlike the rest, and add what you want to watch.",
-  "version": "0.4.0",
+  "description": "コードを、みせものに。関数を星図として眺め、Git の履歴から育ってきた様子を再生し、知りたいことを「観測」として足せる。— See your code as a star map, play how it grew through Git, and add what you want to watch.",
+  "version": "0.6.0",
   "publisher": "otonasi-muonn",
   "license": "MIT",
   "icon": "images/icon.png",

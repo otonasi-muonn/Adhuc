@@ -1,0 +1,25 @@
+10:16:37 zustand 100 cpu 9% battery 2 free 8GB
+10:17:01 zustand 500 cpu 9% battery 2 free 8GB
+10:17:49 zustand 1000 cpu 7% battery 2 free 8GB
+10:19:14 excalidraw 100 cpu 13% battery 1 free 8GB
+10:21:45 excalidraw 500 cpu 6% battery 1 free 9GB
+10:27:16 excalidraw 1000 cpu 18% battery 2 free 9GB
+10:34:31 end cpu 10% battery 2 free 9GB
+10:49:30 excalidraw 100 cpu 9% battery 2 free 9GB
+10:52:18 end cpu 20% battery 2 free 8GB
+10:52:30 excalidraw 500 cpu 10% battery 2 free 8GB
+10:58:45 end cpu 10% battery 2 free 8GB
+batch2 done 10:58:55
+11:01:04 vscode 100 calib 7651 cpu 3% battery 2 free 9GB
+11:16:16 end calib 7664 cpu 12% battery 2 free 9GB
+11:16:34 TypeScript 100 calib 7643 cpu 6% battery 2 free 9GB
+11:32:10 zustand 100 calib 7791 cpu 15% battery 2 free 7GB
+11:32:49 zustand 500 calib 7673 cpu 8% battery 2 free 7GB
+11:34:04 zustand 1000 calib 7447 cpu 10% battery 2 free 7GB
+11:36:02 excalidraw 1000 calib 4679 cpu 7% battery 2 free 7GB
+11:46:36 vscode 100 calib 7748 cpu 15% battery 2 free 7GB
+12:01:50 vscode 500 calib 7869 cpu 38% battery 2 free 6GB
+12:13:01 end calib 4689 cpu 7% battery 2 free 7GB
+12:13:58 ui zustand calib 4643 battery 2
+12:25:56 ui excalidraw calib 5793 battery 2
+12:33:34 ui stopped by hand: excalidraw 2nd run during the playback; vscode, TypeScript not run

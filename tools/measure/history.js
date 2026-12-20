@@ -1,16 +1,17 @@
 // What reading the past costs on a repository, and how much of it is saved by
 // reading each content once. Prints one JSON object (see docs/measurements.md).
 //
-//   node tools/measure/history.js <adhuc> <repository> <commits> [runs] [peakmem]
+//   node tools/measure/history.js <adhuc> <repository> <commits> [runs] [peakmem] [observers]
 //
 // adhuc and peakmem (tools/measure/peakmem, Windows only) are built executables.
 // The newest <commits> commits of the first-parent history are measured, as
 // Adhuc sees them. Counts of files and blobs come from git alone; the number of
-// parses is the number of entries that appear in an empty cache. The cache is
+// parses is the number of entries that appear in an empty cache. observers is
+// a list of IDs (loc,long_functions unless given; "none" for none). The cache is
 // in a folder of its own: nothing of the user's, or of the repository, is changed.
 const { execFileSync, spawn } = require("child_process");
 const fs = require("fs"), os = require("os"), path = require("path");
-const [adhuc, repo, count, runs = "3", peakmem] = process.argv.slice(2);
+const [adhuc, repo, count, runs = "3", peakmem, observers = "loc,long_functions"] = process.argv.slice(2);
 const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", maxBuffer: 1 << 30 });
 // linesOf counts the lines of blobs as an editor does, without a checkout.
 const linesOf = (ids) => {
@@ -171,7 +172,7 @@ async function times(n, before, what) {
   out.structuresFull = await times(+runs, () => {}, () => structures(commits));
 
   out.observers = {};
-  for (const id of ["loc", "long_functions"]) {
+  for (const id of observers.split(",").filter((x) => x !== "none")) {
     say("observer", id);
     out.observers[id] = { empty: await times(+runs, empty, () => observer(id, commits)), full: await times(+runs, () => {}, () => observer(id, commits)) };
   }

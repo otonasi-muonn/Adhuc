@@ -1,0 +1,229 @@
+{
+ "repository": "https://github.com/pmndrs/zustand",
+ "head": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+ "headDate": "2026-12-03T08:29:30+09:00",
+ "measured": "2026-12-20T02:34:22.489Z",
+ "engine": "0.4.0",
+ "git": "git version 2.49.0.windows.1",
+ "node": "v24.19.0",
+ "os": "Windows 11 Home 10.0.26300",
+ "cpu": "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics x16",
+ "memoryGB": 31,
+ "list": {
+  "ms": 524,
+  "first": 116,
+  "lines": 1266,
+  "bytes": 260121,
+  "code": 0,
+  "error": "",
+  "peakProcessMB": 20,
+  "peakAllMB": 86,
+  "runs": [
+   532,
+   513,
+   524
+  ]
+ },
+ "commitsListed": 1265,
+ "commits": 1000,
+ "atHead": {
+  "files": 101,
+  "sources": 50,
+  "tooLarge": 0,
+  "distinct": 50,
+  "sourceLines": 11310,
+  "parsed": 50,
+  "functions": 788,
+  "statements": 4168
+ },
+ "history": {
+  "filesSeen": 99645,
+  "sourcesSeen": 38012,
+  "tooLargeSeen": 0,
+  "distinctSources": 803,
+  "distinctMB": 7.2
+ },
+ "oneCommit": {
+  "ms": 293,
+  "first": 281,
+  "peakProcessMB": 26,
+  "peakAllMB": 153,
+  "MB": 1,
+  "structures": 50,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   293,
+   295,
+   281
+  ]
+ },
+ "withoutReuse": {
+  "sampleMs": [
+   276,
+   277,
+   286,
+   232,
+   197
+  ],
+  "estimateMs": 253600
+ },
+ "neighbour": {
+  "ms": 92,
+  "parsed": 0,
+  "runs": [
+   [
+    92,
+    0
+   ],
+   [
+    90,
+    0
+   ],
+   [
+    88,
+    0
+   ],
+   [
+    91,
+    0
+   ],
+   [
+    90,
+    0
+   ],
+   [
+    88,
+    0
+   ],
+   [
+    203,
+    2
+   ],
+   [
+    185,
+    6
+   ],
+   [
+    92,
+    0
+   ],
+   [
+    93,
+    0
+   ]
+  ]
+ },
+ "structuresEmpty": {
+  "ms": 12403,
+  "first": 257,
+  "peakProcessMB": 28,
+  "peakAllMB": 155,
+  "MB": 24,
+  "structures": 803,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   12747,
+   12339,
+   12403
+  ]
+ },
+ "parses": 803,
+ "cacheMB": 16,
+ "structuresFirstReuse": {
+  "ms": 3642,
+  "first": 125,
+  "peakProcessMB": 25,
+  "peakAllMB": 93,
+  "MB": 24,
+  "structures": 803,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   3642
+  ]
+ },
+ "structuresFull": {
+  "ms": 2043,
+  "first": 88,
+  "peakProcessMB": 26,
+  "peakAllMB": 94,
+  "MB": 24,
+  "structures": 803,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   2030,
+   2043,
+   2064
+  ]
+ },
+ "observers": {
+  "loc": {
+   "empty": {
+    "ms": 749,
+    "first": 113,
+    "peakProcessMB": 32,
+    "peakAllMB": 214,
+    "status": {
+     "ok": 1000
+    },
+    "error": "",
+    "runs": [
+     749,
+     766,
+     745
+    ]
+   },
+   "full": {
+    "ms": 797,
+    "first": 116,
+    "peakProcessMB": 32,
+    "peakAllMB": 212,
+    "status": {
+     "ok": 1000
+    },
+    "error": "",
+    "runs": [
+     797,
+     766,
+     847
+    ]
+   }
+  },
+  "long_functions": {
+   "empty": {
+    "ms": 4065,
+    "first": 402,
+    "peakProcessMB": 90,
+    "peakAllMB": 462,
+    "status": {
+     "ok": 1000
+    },
+    "error": "",
+    "runs": [
+     4153,
+     4065,
+     3663
+    ]
+   },
+   "full": {
+    "ms": 879,
+    "first": 91,
+    "peakProcessMB": 34,
+    "peakAllMB": 372,
+    "status": {
+     "ok": 1000
+    },
+    "error": "",
+    "runs": [
+     879,
+     863,
+     900
+    ]
+   }
+  }
+ },
+ "reducedBy": 0.97888
+}

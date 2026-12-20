@@ -1,0 +1,229 @@
+{
+ "repository": "https://github.com/excalidraw/excalidraw",
+ "head": "9743fa54f920249a594305c9306e8204b6dbeaf7",
+ "headDate": "2026-12-18T15:38:34+01:00",
+ "measured": "2026-12-20T01:49:41.805Z",
+ "engine": "0.4.0",
+ "git": "git version 2.49.0.windows.1",
+ "node": "v24.19.0",
+ "os": "Windows 11 Home 10.0.26300",
+ "cpu": "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics x16",
+ "memoryGB": 31,
+ "list": {
+  "ms": 5893,
+  "first": 150,
+  "lines": 4154,
+  "bytes": 908169,
+  "code": 0,
+  "error": "",
+  "peakProcessMB": 27,
+  "peakAllMB": 221,
+  "runs": [
+   5893,
+   5589,
+   9161
+  ]
+ },
+ "commitsListed": 4153,
+ "commits": 100,
+ "atHead": {
+  "files": 1480,
+  "sources": 843,
+  "tooLarge": 0,
+  "distinct": 843,
+  "sourceLines": 276662,
+  "parsed": 843,
+  "functions": 11231,
+  "statements": 84792
+ },
+ "history": {
+  "filesSeen": 137775,
+  "sourcesSeen": 75168,
+  "tooLargeSeen": 0,
+  "distinctSources": 1936,
+  "distinctMB": 43.9
+ },
+ "oneCommit": {
+  "ms": 2160,
+  "first": 2160,
+  "peakProcessMB": 117,
+  "peakAllMB": 372,
+  "MB": 14,
+  "structures": 843,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   2160,
+   2234,
+   1969
+  ]
+ },
+ "withoutReuse": {
+  "sampleMs": [
+   1913,
+   1761,
+   1643,
+   1609,
+   1524
+  ],
+  "estimateMs": 169000
+ },
+ "neighbour": {
+  "ms": 248,
+  "parsed": 7,
+  "runs": [
+   [
+    225,
+    4
+   ],
+   [
+    248,
+    3
+   ],
+   [
+    554,
+    53
+   ],
+   [
+    138,
+    0
+   ],
+   [
+    1030,
+    274
+   ],
+   [
+    235,
+    2
+   ],
+   [
+    292,
+    7
+   ],
+   [
+    390,
+    14
+   ],
+   [
+    118,
+    0
+   ],
+   [
+    236,
+    7
+   ]
+  ]
+ },
+ "structuresEmpty": {
+  "ms": 9021,
+  "first": 1893,
+  "peakProcessMB": 136,
+  "peakAllMB": 420,
+  "MB": 78,
+  "structures": 1936,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   9021,
+   9124,
+   9021
+  ]
+ },
+ "parses": 1936,
+ "cacheMB": 64,
+ "structuresFirstReuse": {
+  "ms": 3895,
+  "first": 1296,
+  "peakProcessMB": 77,
+  "peakAllMB": 145,
+  "MB": 78,
+  "structures": 1936,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   3895
+  ]
+ },
+ "structuresFull": {
+  "ms": 1444,
+  "first": 319,
+  "peakProcessMB": 106,
+  "peakAllMB": 174,
+  "MB": 78,
+  "structures": 1936,
+  "skipped": {},
+  "error": "",
+  "runs": [
+   1451,
+   1433,
+   1444
+  ]
+ },
+ "observers": {
+  "loc": {
+   "empty": {
+    "ms": 1550,
+    "first": 503,
+    "peakProcessMB": 38,
+    "peakAllMB": 373,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     1550,
+     1554,
+     1548
+    ]
+   },
+   "full": {
+    "ms": 1539,
+    "first": 500,
+    "peakProcessMB": 38,
+    "peakAllMB": 377,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     1505,
+     1564,
+     1539
+    ]
+   }
+  },
+  "long_functions": {
+   "empty": {
+    "ms": 15143,
+    "first": 4425,
+    "peakProcessMB": 200,
+    "peakAllMB": 871,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     14357,
+     15143,
+     15197
+    ]
+   },
+   "full": {
+    "ms": 6201,
+    "first": 928,
+    "peakProcessMB": 39,
+    "peakAllMB": 756,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     6346,
+     5654,
+     6201
+    ]
+   }
+  }
+ },
+ "reducedBy": 0.97424
+}

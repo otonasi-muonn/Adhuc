@@ -1,0 +1,225 @@
+{
+ "repository": "https://github.com/microsoft/vscode",
+ "head": "efda38e70c05a91a89e6d8261990aa2463b935bd",
+ "headDate": "2026-12-19T07:32:14Z",
+ "measured": "2026-12-20T02:01:23.164Z",
+ "engine": "0.4.0",
+ "git": "git version 2.49.0.windows.1",
+ "node": "v24.19.0",
+ "os": "Windows 11 Home 10.0.26300",
+ "cpu": "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics x16",
+ "memoryGB": 31,
+ "list": {
+  "ms": 63103,
+  "first": 600,
+  "lines": 10003,
+  "bytes": 2318848,
+  "code": 0,
+  "error": "",
+  "peakProcessMB": 67,
+  "peakAllMB": 263,
+  "runs": [
+   63103
+  ]
+ },
+ "commitsListed": 10000,
+ "commits": 100,
+ "atHead": {
+  "files": 21741,
+  "sources": 16057,
+  "tooLarge": 8,
+  "distinct": 16001,
+  "sourceLines": 5534081,
+  "parsed": 16001,
+  "functions": 332728,
+  "statements": 2275167
+ },
+ "history": {
+  "filesSeen": 2173024,
+  "sourcesSeen": 1604818,
+  "tooLargeSeen": 800,
+  "distinctSources": 16375,
+  "distinctMB": 255.8
+ },
+ "oneCommit": {
+  "ms": 40971,
+  "first": 40970,
+  "peakProcessMB": 602,
+  "peakAllMB": 1338,
+  "MB": 52,
+  "structures": 3110,
+  "skipped": {
+   "the index is full (48 MB)": 12891,
+   "larger than 1024 KB, not parsed": 8
+  },
+  "error": "",
+  "runs": [
+   40971
+  ]
+ },
+ "withoutReuse": {
+  "sampleMs": [
+   40877,
+   51482,
+   53904,
+   56026,
+   55500
+  ],
+  "estimateMs": 5155780
+ },
+ "neighbour": {
+  "ms": 963,
+  "parsed": 2,
+  "runs": [
+   [
+    794,
+    0
+   ],
+   [
+    963,
+    11
+   ],
+   [
+    846,
+    0
+   ],
+   [
+    1090,
+    15
+   ],
+   [
+    1134,
+    15
+   ],
+   [
+    1065,
+    2
+   ],
+   [
+    949,
+    1
+   ],
+   [
+    953,
+    3
+   ],
+   [
+    997,
+    1
+   ],
+   [
+    736,
+    0
+   ]
+  ]
+ },
+ "structuresEmpty": {
+  "ms": 78458,
+  "first": 49035,
+  "peakProcessMB": 663,
+  "peakAllMB": 1324,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   78458
+  ]
+ },
+ "parses": 16375,
+ "cacheMB": 458,
+ "structuresFirstReuse": {
+  "ms": 20471,
+  "first": 10511,
+  "peakProcessMB": 657,
+  "peakAllMB": 730,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   20471
+  ]
+ },
+ "structuresFull": {
+  "ms": 13431,
+  "first": 2831,
+  "peakProcessMB": 656,
+  "peakAllMB": 729,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   13431
+  ]
+ },
+ "observers": {
+  "loc": {
+   "empty": {
+    "ms": 131942,
+    "first": 8658,
+    "peakProcessMB": 110,
+    "peakAllMB": 1093,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     131942
+    ]
+   },
+   "full": {
+    "ms": 129811,
+    "first": 7970,
+    "peakProcessMB": 112,
+    "peakAllMB": 1099,
+    "status": {
+     "ok": 100
+    },
+    "error": "",
+    "runs": [
+     129811
+    ]
+   }
+  },
+  "long_functions": {
+   "empty": {
+    "ms": 53944,
+    "first": 10393,
+    "peakProcessMB": 241,
+    "peakAllMB": 1054,
+    "status": {
+     "error": 3
+    },
+    "error": "adhuc: stopped: the observer went over its limits (10s, 256 MB) 3 times in a row",
+    "runs": [
+     53944
+    ]
+   },
+   "full": {
+    "ms": 22840,
+    "first": 10346,
+    "peakProcessMB": 78,
+    "peakAllMB": 930,
+    "status": {
+     "error": 3
+    },
+    "error": "adhuc: stopped: the observer went over its limits (10s, 256 MB) 3 times in a row",
+    "runs": [
+     22840
+    ]
+   }
+  }
+ },
+ "reducedBy": 0.9898
+}

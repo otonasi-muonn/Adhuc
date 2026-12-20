@@ -5,7 +5,7 @@
 //
 // Needs a built extension (npm run build). VS Code runs with a profile and an
 // Adhuc folder of its own, in the temporary folder, and is closed at the end.
-// Keep its window in view: a hidden page stops playing, as it should.
+// Do not minimise its window: a hidden page stops playing, as it should.
 const { spawn, execFileSync } = require("child_process");
 const fs = require("fs"), os = require("os"), path = require("path");
 const { pathToFileURL } = require("url");
@@ -20,7 +20,7 @@ async function measure(port) {
   fs.mkdirSync(path.join(home, "user", "User"), { recursive: true });
   fs.writeFileSync(path.join(home, "user", "User", "settings.json"), JSON.stringify({ "chat.disableAIFeatures": true, "telemetry.telemetryLevel": "off", "update.mode": "none", "workbench.startupEditor": "none" }));
   const t0 = Date.now();
-  const args = [`--remote-debugging-port=${port}`, `--extensionDevelopmentPath=${extension}`, `--user-data-dir=${path.join(home, "user")}`, `--extensions-dir=${path.join(home, "ext")}`, "--disable-extensions", "--disable-workspace-trust", "--skip-welcome", "--skip-release-notes", "--disable-updates", `--folder-uri=${pathToFileURL(path.resolve(repo)).href}`];
+  const args = [`--remote-debugging-port=${port}`, `--extensionDevelopmentPath=${extension}`, `--user-data-dir=${path.join(home, "user")}`, `--extensions-dir=${path.join(home, "ext")}`, "--disable-extensions", "--disable-workspace-trust", "--skip-welcome", "--skip-release-notes", "--disable-updates", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", `--folder-uri=${pathToFileURL(path.resolve(repo)).href}`];
   const vscode = spawn(code, args, { env: { ...process.env, ADHUC_HOME: path.join(home, "home"), ADHUC_CACHE: path.join(home, "cache") }, stdio: "ignore" });
   try {
     let page;

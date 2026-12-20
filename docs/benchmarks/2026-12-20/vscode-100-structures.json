@@ -1,0 +1,176 @@
+{
+ "repository": "https://github.com/microsoft/vscode",
+ "head": "efda38e70c05a91a89e6d8261990aa2463b935bd",
+ "headDate": "2026-12-19T07:32:14Z",
+ "measured": "2026-12-20T02:46:55.549Z",
+ "engine": "0.4.0",
+ "git": "git version 2.49.0.windows.1",
+ "node": "v24.19.0",
+ "os": "Windows 11 Home 10.0.26300",
+ "cpu": "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics x16",
+ "memoryGB": 31,
+ "list": {
+  "ms": 65917,
+  "first": 543,
+  "lines": 10003,
+  "bytes": 2318848,
+  "code": 0,
+  "error": "",
+  "peakProcessMB": 67,
+  "peakAllMB": 263,
+  "runs": [
+   64736,
+   65917,
+   68106
+  ]
+ },
+ "commitsListed": 10000,
+ "commits": 100,
+ "atHead": {
+  "files": 21741,
+  "sources": 16057,
+  "tooLarge": 8,
+  "distinct": 16001,
+  "sourceLines": 5534081,
+  "parsed": 16001,
+  "functions": 332728,
+  "statements": 2275167
+ },
+ "history": {
+  "filesSeen": 2173024,
+  "sourcesSeen": 1604818,
+  "tooLargeSeen": 800,
+  "distinctSources": 16375,
+  "distinctMB": 255.8
+ },
+ "oneCommit": {
+  "ms": 36283,
+  "first": 36283,
+  "peakProcessMB": 601,
+  "peakAllMB": 1324,
+  "MB": 52,
+  "structures": 3110,
+  "skipped": {
+   "the index is full (48 MB)": 12891,
+   "larger than 1024 KB, not parsed": 8
+  },
+  "error": "",
+  "runs": [
+   43025,
+   30669,
+   36283
+  ]
+ },
+ "withoutReuse": {
+  "sampleMs": [
+   44198,
+   42767,
+   43160,
+   44147,
+   42815
+  ],
+  "estimateMs": 4341740
+ },
+ "neighbour": {
+  "ms": 773,
+  "parsed": 2,
+  "runs": [
+   [
+    699,
+    0
+   ],
+   [
+    771,
+    11
+   ],
+   [
+    611,
+    0
+   ],
+   [
+    814,
+    15
+   ],
+   [
+    877,
+    15
+   ],
+   [
+    798,
+    2
+   ],
+   [
+    746,
+    1
+   ],
+   [
+    773,
+    3
+   ],
+   [
+    800,
+    1
+   ],
+   [
+    657,
+    0
+   ]
+  ]
+ },
+ "structuresEmpty": {
+  "ms": 71102,
+  "first": 43490,
+  "peakProcessMB": 668,
+  "peakAllMB": 1335,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   72282,
+   71102,
+   70942
+  ]
+ },
+ "parses": 16375,
+ "cacheMB": 458,
+ "structuresFirstReuse": {
+  "ms": 20725,
+  "first": 10492,
+  "peakProcessMB": 656,
+  "peakAllMB": 729,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   20725
+  ]
+ },
+ "structuresFull": {
+  "ms": 12525,
+  "first": 2754,
+  "peakProcessMB": 658,
+  "peakAllMB": 731,
+  "MB": 736,
+  "structures": 16371,
+  "skipped": {
+   "the index is full (48 MB)": 4,
+   "larger than 1024 KB, not parsed": 16
+  },
+  "error": "",
+  "runs": [
+   11446,
+   12534,
+   12525
+  ]
+ },
+ "observers": {},
+ "reducedBy": 0.9898
+}
