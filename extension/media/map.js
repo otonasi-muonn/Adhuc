@@ -20,6 +20,7 @@
   const BIRTH_MS = 900;
   const PULSE_MS = 2400;
   const FADE_MS = 800; // a star that is gone
+  const FEW_NAMES = 12; // so many emphasised stars are all named; of more, as many
   const STILL = root.matchMedia && root.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const parentDir = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
@@ -854,7 +855,8 @@
     }
 
     // Names: always for the selected, hovered, and emphasised stars; for the
-    // rest, the largest first, as long as they do not overlap.
+    // rest, the largest first, as long as they do not overlap. Of many
+    // emphasised stars only some are named: the light is what is to be seen.
     function labels(c, focus) {
       const placed = [];
       const font = getComputedStyle(document.body).getPropertyValue("--vscode-font-family") || "sans-serif";
@@ -868,7 +870,7 @@
         // A few highlighted places are all named; many (the changes since
         // the last visit) go first but give way where names would overlap.
         const lit = focus ? focus.has(n.unit.index) && !n.gone : st.marks.size && st.marks.size <= 16 && st.marks.has(n.unit.index);
-        const special = n === st.selected || n === st.hover || (lit && focus && focus.size <= 12);
+        const special = n === st.selected || n === st.hover || (lit && focus && focus.size <= FEW_NAMES);
         if (!special && n.type === "fn" && !n.unit.name) continue; // nothing to call it by
         const rank = special ? 1e9 : lit ? 1e7 + n.r : n.landmark && !focus ? 1e6 + n.r : n.type === "file" ? n.r * view.k * 0.5 - 2 : n.r * view.k;
         if (!special && rank < (n.type === "file" ? 8 : 9)) continue;
@@ -902,7 +904,8 @@
         }
         ctx.textAlign = "start";
       }
-      for (const w of want) if (w.rank < 1e9) place(w);
+      const rest = want.filter((w) => w.rank < 1e9);
+      for (const w of focus && focus.size > FEW_NAMES ? rest.slice(0, FEW_NAMES) : rest) place(w);
       ctx.globalAlpha = 1;
 
       function hits(box) {

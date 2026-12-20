@@ -1218,7 +1218,8 @@ async function newObserver() {
     return;
   }
   const id = await vscode.window.showInputBox({
-    title: "Adhuc: 観測の名前（ファイル名）",
+    title: "Adhuc: 観測のファイル名",
+    prompt: "このままで構いません（拡張子は要りません）",
     ignoreFocusOut: true,
     value: suggestId(wish, scope.dir),
     validateInput: (v) =>
@@ -1259,14 +1260,15 @@ async function newObserver() {
   ].join("\n");
   await vscode.env.clipboard.writeText(request);
   const installed = agentTargets().some((t) => t.state === "installed" || t.state === "outdated");
-  const actions = installed ? ["雛形を開く"] : ["AI エージェントの設定", "雛形を開く"];
+  const setup = "AI エージェントの設定（任意）";
+  const actions = installed ? ["雛形を開く"] : [setup, "雛形を開く"];
   const choice = await vscode.window.showInformationMessage(
-    "Adhuc: 依頼文をクリップボードにコピーしました。普段使っている AI エージェントに貼り付けてください。観測が書かれると、Adhuc の「観測」に自動で現れます。",
+    "Adhuc: 依頼文をコピーしました。普段使っている AI エージェントに、そのまま貼り付けてください。できあがると、結果が「観測」に自動で出ます。",
     ...actions,
   );
   if (choice === "雛形を開く") {
     await vscode.window.showTextDocument(vscode.Uri.file(file), { viewColumn: vscode.ViewColumn.One });
-  } else if (choice === "AI エージェントの設定") {
+  } else if (choice === setup) {
     await setupAgents(false);
   }
 }

@@ -192,7 +192,11 @@
 
   // ---- lenses: one observer seen through its shapes ---------------------------
 
+  // An observer asked for and not written yet: what `placeholder` in extension.ts leaves.
+  const unwritten = (ob) => ob.status === "skipped" && (ob.reason || "").startsWith("作成待ち");
+
   function headline(ob) {
+    if (unwritten(ob)) return { text: "作成待ち" };
     if (ob.held) return { text: STATUS.held };
     if (ob.status === "error") return { text: STATUS.error };
     if (ob.status === "skipped") return { text: STATUS.skipped };
@@ -418,7 +422,7 @@
   }
 
   // What the changes on the map are counted from.
-  const sinceWord = () => (!at ? "前回見たときから" : base !== hist.before(at) ? "少し前から" : tour ? "前の依頼から" : "前のコミットから");
+  const sinceWord = () => (!at ? "前回見たときから" : base !== hist.before(at) ? "前に表示した時点から" : tour ? "前の依頼から" : "前のコミットから");
 
   // What changed in a commit, by file: names alone say little to someone who
   // did not write them. The counts are those next to the date.
@@ -447,7 +451,7 @@
       "article",
       { class: "details" },
       backButton(),
-      h("header", {}, h("h2", {}, base !== hist.before(at) ? "少し前から変わったところ" : tour ? "この依頼で変わったところ" : "このコミットで変わったところ")),
+      h("header", {}, h("h2", {}, base !== hist.before(at) ? "前に表示した時点から変わったところ" : tour ? "この依頼で変わったところ" : "このコミットで変わったところ")),
       base ? null : h("p", { class: "note" }, "最初のコミットなので、すべてが「追加」です。"),
       section("added", "追加", stars.added, fl.added, fx.added.map(now)),
       section("changed", "変更", stars.changed, fl.changed, fx.changed.map(now)),
@@ -576,7 +580,7 @@
 
   function matchCard(d) {
     const only = d.columns.map((c, i) => ({ c, keys: d.rows.filter((r) => r.in[i] && r.in.some((x) => !x)).map((r) => r.key) }));
-    const title = d.columns.length === 2 ? `「${d.columns[0].title}」と「${d.columns[1].title}」で、片方にしかない名前が ${d.missing.length} 個あります` : `${d.columns.map((c) => `「${c.title}」`).join("")}で、揃っていない名前が ${d.missing.length} 個あります`;
+    const title = d.columns.length === 2 ? `2 つの観測「${d.columns[0].title}」と「${d.columns[1].title}」で、片方にしかない名前が ${d.missing.length} 個あります` : `${d.columns.map((c) => `「${c.title}」`).join("")}で、揃っていない名前が ${d.missing.length} 個あります`;
     return card(
       d,
       () => go("match", { match: d.id }),
@@ -607,9 +611,9 @@
       "article",
       { class: "details" },
       backButton(),
-      h("header", {}, h("h2", {}, "片方にしかない名前"), h("span", { class: "meta" }, `${d.rows.length} 個の名前`)),
+      h("header", {}, h("h2", {}, "片方にしかない名前"), h("span", { class: "meta" }, `全 ${d.rows.length} 個のうち ${d.missing.length} 個`)),
       h("p", { class: "lead" }, `${d.columns.map((c) => `「${c.title}」`).join("と")}が出した名前を並べました。共通 ${d.shared} 個、片方にしかないもの ${d.missing.length} 個。`),
-      h("p", { class: "desc" }, "各観測はそれぞれ独立して動いており、同じ名前が出たものを Adhuc が並べています。片方にしかないのは事実で、問題とは限りません。"),
+      h("p", { class: "desc" }, "別々の観測が出した名前を、Adhuc が並べて比べています。片方にしかなくても、問題とは限りません。"),
       d.partial ? h("p", { class: "note" }, "件数の上限で一部が省かれた観測があるため、一部の名前だけで比べています。") : null,
       h(
         "div",
@@ -697,7 +701,7 @@
             "details",
             { class: "evidence", open: true },
             h("summary", {}, `内訳：${n} か所`),
-            h("p", { class: "desc" }, `1 行が 1 か所です。列は、その行と、同じ { } の中でそのあと（次の ${M.featureLabel(c.pivot)} まで）に出てくるもの。● そのまま、○ if や for の中${few ? "" : "、· なし"}。左の印が同じ行は同じ形です。黄色は、いちばん多い形と違う場所です（列を選ぶと、その列で多い側と違う場所）。列の名前を押すと、その列に注目します。`),
+            h("p", { class: "desc", title: `その行のあと、同じ { } の中で次の ${M.featureLabel(c.pivot)} までに出てくるものを並べています。左の印が同じ行は、並びも同じです` }, `1 行が 1 か所で、列はそのあとに続く処理です（● そのまま、○ if や for の中${few ? "" : "、· なし"}）。黄色は、多いほうと違う場所です。列の名前を押すと、その列だけを比べます。`),
             h("div", { class: "table-wrap" }, h("table", { class: "matrix" + (few ? " few" : "") }, h("thead", {}, head), h("tbody", {}, rows))),
             c.sites.length > LIMIT ? more("compare:" + ui.pivot, c.sites.length, LIMIT) : null,
             c.columns.length > cols.length || ui.all ? h("button", { class: "more", onclick: () => ((ui.all = !ui.all), render()) }, ui.all ? "よく現れる要素だけにする" : `ほかの要素も表示（全 ${c.columns.length} 列）`) : null,
@@ -944,7 +948,8 @@
     if (ob.status === "waiting") body.push(h("p", { class: "empty" }, playing ? "この時点の数は、まだ届いていません。" : "この時点のコードで数えています…"));
     if (ob.status === "stopped") body.push(h("p", { class: "note" }, `この時点の数は、まだありません（${ob.error}）。`));
     if (ob.status === "error") body.push(h("p", { class: "note" }, at ? "この時点のコードでは、数えられませんでした。ほかの時点の数には影響しません。" : "観測の実行中にエラーが起きました。"), h("pre", { class: "error" }, ob.error));
-    if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, at ? `この時点のコードには対象がありませんでした（理由：${ob.reason}）。0 件とは別のものです。` : `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
+    if (unwritten(ob)) body.push(h("p", { class: "note" }, "まだ書かれていません。クリップボードの依頼文を AI エージェントに渡してください。書かれると、ここに結果が出ます。"));
+    else if (ob.status === "skipped") body.push(h("p", { class: "skipped" }, at ? `この時点のコードには対象がありませんでした（理由：${ob.reason}）。0 件とは別のものです。` : `このプロジェクトには対象がないため、対象外です（理由：${ob.reason}）。`));
     if (ob.status === "ok") {
       const keys = T.valuesOf(ob.observations);
       const keyFor = (o) => (keys.find((k) => k.of === "metric" && k.label === (o.label || "") && k.value === o.value) || {}).key;
@@ -1343,7 +1348,7 @@
     const points = c.commits.map((id) => Object.assign({ i: hist.indexOf(id) }, trend.point(id, v.key))).filter((q) => q.i >= 0).sort((a, b) => a.i - b.i);
     points.push({ i: n, v: now && now.value, more: now && now.more, gap: now ? now.gap : "absent", text: now && now.text });
     const failed = points.filter((q) => q.gap === "error").length;
-    const states = [c.running ? (c.done < c.of ? `数えています… ${fmt(c.done)} / ${fmt(c.of)} コミット` : "この時点を数えています…") : c.stopped ? `数えるのを中断しました（${c.stopped}）` : c.all ? "" : `全 ${fmt(n)} コミットから ${fmt(c.of)} 点を選んで表示`, failed ? `数えられなかった時点が ${fmt(failed)} 件` : ""];
+    const states = [c.running ? (c.done < c.of ? `数えています… ${fmt(c.done)} / ${fmt(c.of)} コミット` : "この時点を数えています…") : c.stopped ? `数えるのを中断しました（${c.stopped}）` : c.all ? "" : `全 ${fmt(n)} コミットのうち、等間隔の ${fmt(c.of)} 点`, failed ? `数えられなかった時点が ${fmt(failed)} 件` : ""];
     return { name: ob.title, label: v.of === "items" ? `${v.label || "項目"}の件数` : v.label === ob.title ? "" : v.label, unit: v.unit || (v.of === "items" ? "件" : ""), note: "今の観測プログラムで、それぞれの時点のコードを数えたものです。押すと観測を開きます", state: states.filter(Boolean).join(" · "), closes: true, points };
   }
 
@@ -1471,8 +1476,8 @@
       spot: ".player",
       title: "育ってきた様子を眺める",
       text: () => [
-        `機能を頼むたびに、星が生まれ、変わり、消えていきます（${functionsOf(tour.models[0])} 個から ${functionsOf(tour.models[tour.models.length - 1])} 個へ）。実線の輪は追加、点線の輪は変更です。`,
-        "途中で止めることも、好きなところへ戻ることもできます。あなたのプロジェクトでは、Git のコミットがここに並びます。",
+        `機能を頼むたびに、星が生まれ、変わり、消えていきます（${functionsOf(tour.models[0])} 個から ${functionsOf(tour.models[tour.models.length - 1])} 個へ）。再生すると、増えた星に実線の輪、変わった星に点線の輪が付きます。`,
+        "途中で止めることも、好きなところへ戻ることもできます。あなたのプロジェクトでは、Git のコミットを順にたどります。",
       ],
     },
     {
