@@ -165,6 +165,8 @@ async function times(n, before, what) {
   out.structuresEmpty = await times(+runs, empty, () => structures(commits));
   out.parses = entries().length; // each content once, if it equals distinctSources
   out.cacheMB = Math.round(entries().reduce((n, f) => n + fs.statSync(path.join(cache, "syntax", String(f))).size, 0) / 1048576);
+  // The first time new files are opened, a virus scanner may look at each.
+  out.structuresFirstReuse = await times(1, () => {}, () => structures(commits));
   say(commits.length, "commits, full cache");
   out.structuresFull = await times(+runs, () => {}, () => structures(commits));
 

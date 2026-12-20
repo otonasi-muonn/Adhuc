@@ -10,8 +10,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"go.starlark.net/starlark"
@@ -29,6 +32,9 @@ const maxWalkFiles = 20000
 // receives the list and the code map draws it, so it is bounded like any
 // other output (a very large monorepo is observed in part: Scope.Truncated).
 const maxFiles = 100000
+
+// openers is how many files are opened at the same time where many are.
+const openers = 8
 
 // Scope says how the set of visible files was decided, so that "nothing
 // found" can be told apart from "not looked at".
@@ -89,27 +95,51 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 		return nil, err
 	}
 	ws := &Workspace{Dir: abs, Scope: scope, root: root, allowed: map[string]bool{}, sizes: map[string]int64{}}
-	for _, p := range candidates {
-		p = path.Clean(p)
-		// Observers are about the project, not about Adhuc: its own directory
-		// (the observers themselves) is not part of what they see.
-		if ws.allowed[p] || p == ".adhuc" || strings.HasPrefix(p, ".adhuc/") {
-			continue
+	for i := range candidates {
+		candidates[i] = path.Clean(candidates[i])
+	}
+	// Observers are about the project, not about Adhuc: its own directory
+	// (the observers themselves) is not part of what they see.
+	candidates = slices.DeleteFunc(candidates, func(p string) bool { return p == ".adhuc" || strings.HasPrefix(p, ".adhuc/") })
+	for start := 0; start < len(candidates) && !ws.Scope.Truncated; start += maxFiles {
+		chunk := candidates[start:min(start+maxFiles, len(candidates))]
+		for i, size := range fileSizes(root, chunk) {
+			switch p := chunk[i]; {
+			case size < 0 || ws.allowed[p]:
+			case len(ws.files) == maxFiles:
+				ws.Scope.Truncated = true
+			default:
+				ws.add(p)
+				ws.sizes[p] = size
+			}
 		}
-		if len(ws.files) == maxFiles {
-			ws.Scope.Truncated = true
-			break
-		}
-		// Drops deleted-but-tracked files, submodules, and symlinks leaving root.
-		info, err := root.Stat(filepath.FromSlash(p))
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		ws.add(p)
-		ws.sizes[p] = info.Size()
 	}
 	sort.Strings(ws.files)
 	return ws, nil
+}
+
+// fileSizes gives each file's size, or -1 for what is not a file to observe:
+// deleted but tracked, a submodule, or a link leaving root. Several are looked
+// at a time: on Windows each is opened, and where a virus scanner checks a file
+// the first time that happens, one by one takes minutes in a large repository.
+func fileSizes(root *os.Root, files []string) []int64 {
+	sizes := make([]int64, len(files))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range openers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := int(next.Add(1)) - 1; i < len(files); i = int(next.Add(1)) - 1 {
+				sizes[i] = -1
+				if info, err := root.Stat(filepath.FromSlash(files[i])); err == nil && info.Mode().IsRegular() {
+					sizes[i] = info.Size()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return sizes
 }
 
 // openWorkspaceFiles is used by observer processes: the parent has already

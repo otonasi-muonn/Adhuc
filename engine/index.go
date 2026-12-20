@@ -151,6 +151,13 @@ func indexSyntax(ws *Workspace, files []string, cache string) SyntaxIndex {
 					continue
 				}
 				results[i] = parsed{s: s, cached: cached}
+				// Observers open the new entries next, one at a time and within
+				// their own time limit. A virus scanner's look at a file when it
+				// is first opened is better waited for here, where several are
+				// read at once, as long as the index itself has time to spare.
+				if !cached && time.Since(start) < syntaxLimits.Timeout/4 {
+					fileSyntax(syntaxLanguage(files[i]), src, cache, false)
+				}
 			}
 		}()
 	}

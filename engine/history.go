@@ -536,8 +536,7 @@ func writePast(dir string, commits []string, have map[string]bool, stdout io.Wri
 	for start, n := 0, 2; start < len(commits); start, n = start+n, pastChunk {
 		chunk := commits[start:min(start+n, len(commits))]
 		states := make([]PastState, len(chunk))
-		need := map[string]pastFile{} // structures not held, sent, or cached
-		found := map[string]json.RawMessage{}
+		want := map[string]pastFile{} // structures not held or sent
 		reasons := map[string]string{}
 		for i, c := range chunk {
 			states[i] = PastState{Commit: c, Files: [][4]any{}}
@@ -557,21 +556,17 @@ func writePast(dir string, commits []string, have map[string]bool, stdout io.Wri
 			for _, f := range files {
 				states[i].Files = append(states[i].Files, [4]any{f.path, o.sizes[f.id], f.id, f.lang})
 				key := f.id + "." + f.lang
-				if f.lang == "" || have[key] || found[key] != nil || reasons[key] != "" {
-					continue
-				}
-				if _, ok := need[key]; ok {
+				if f.lang == "" || have[key] || reasons[key] != "" {
 					continue
 				}
 				if o.sizes[f.id] > maxParseBytes {
 					reasons[key] = fmt.Sprintf("larger than %d KB, not parsed", maxParseBytes>>10)
-				} else if raw := readCachedRaw(cache, syntaxKey(f.lang, f.id)); raw != nil {
-					found[key] = raw
 				} else {
-					need[key] = f
+					want[key] = f
 				}
 			}
 		}
+		found, need := cachedStructures(cache, want)
 		if err := o.parse(need, cache, found, reasons); err != nil {
 			return err
 		}
@@ -614,6 +609,39 @@ func writePast(dir string, commits []string, have map[string]bool, stdout io.Wri
 	}
 	pruneCache(cache)
 	return nil
+}
+
+// cachedStructures parts what is wanted into what the cache has, and the rest.
+// Entries are read several at a time: where a virus scanner looks at each file
+// the first time it is opened, one by one takes longer than parsing again.
+func cachedStructures(cache string, want map[string]pastFile) (map[string]json.RawMessage, map[string]pastFile) {
+	found, need := map[string]json.RawMessage{}, map[string]pastFile{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	work := make(chan string)
+	for range openers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for key := range work {
+				f := want[key]
+				raw := readCachedRaw(cache, syntaxKey(f.lang, f.id))
+				mu.Lock()
+				if raw != nil {
+					found[key] = raw
+				} else {
+					need[key] = f
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for key := range want {
+		work <- key
+	}
+	close(work)
+	wg.Wait()
+	return found, need
 }
 
 // blobJob is what a parsing process gets: sources to reduce to structure.
